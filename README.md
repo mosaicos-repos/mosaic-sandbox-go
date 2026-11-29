@@ -7,13 +7,7 @@ The Go SDK uses only the standard library and supports Go 1.22 or newer.
 Install the current release through the Go proxy:
 
 ```bash
-go get github.com/mosaicos-repos/mosaic-sandbox-go@v0.15.7
-```
-
-After SDK 0.15.8 is published, install the new release with:
-
-```bash
-go get github.com/mosaicos-repos/mosaic-sandbox-go@v0.15.8
+go get github.com/mosaicos-repos/mosaic-sandbox-go@latest
 ```
 
 Set `MOSAIC_API_TOKEN` before making requests:
@@ -22,43 +16,33 @@ Set `MOSAIC_API_TOKEN` before making requests:
 export MOSAIC_API_TOKEN='your-token'
 ```
 
-## SDK 0.15.8 release preparation
+## SDK 0.15.9 release preparation
 
-The Go module inputs are unchanged from `v0.15.7`. All 18 inputs match
-protected Mosaic Sandbox implementation snapshot
-`1c213a55c8e3e767ade7df5f1f1ec91d3fcd17e4` byte for byte. The coordinated
-Python/TypeScript release adds environment lookup by name and overload retries,
-in addition to in-flight idempotency retries and Python's safe archive symlinks.
-Go has no behavior changes.
+This coordinated release leaves Go behavior unchanged from `v0.15.8`.
+All 18 module inputs and LICENSE/NOTICE match protected Mosaic Sandbox
+source `d336d185e3f643547cbbdadd6ba4ba2082c1df79` byte for byte.
+The combined module-input content digest is
+`48bd381dea8f95f8c050881f2fed3f5e8bfba58313c90a061b028110920561d4`.
 
-[Source release preparation PR #1754](https://github.com/mosaicos-repos/mosaic-sandbox/pull/1754)
-adds a guarded, expiring dependency exception and its release record without
-changing the frozen implementation. Once that reviewed preparation merges,
-the signed `sdk-v0.15.8` source tag will identify its final protected-main commit.
-The final source is protected-main commit
-`d4a659da60e528e90f4bf86491dd10a0f46564da`, merged in source PR #1754 after
-Nitin Rao's Security review. The signed public `v0.15.8` tag on this mirror PR's
-merge commit will include this exact provenance line:
+The Python and TypeScript SDKs add bounded create recovery, richer retry
+errors and lifecycle settlement handling. The source release notes are in
+[SDK 0.15.9](https://github.com/mosaicos-repos/mosaic-sandbox/blob/d336d185e3f643547cbbdadd6ba4ba2082c1df79/docs/sdk-release-0.15.9.md),
+with lifecycle settlement added by source PR #2481 after those notes.
+The signed mirror `v0.15.9` tag will contain this exact provenance line:
 
 ```text
-Source: mosaicos-repos/mosaic-sandbox sdk-v0.15.8 (d4a659da60e528e90f4bf86491dd10a0f46564da)
+Source: mosaicos-repos/mosaic-sandbox sdk-v0.15.9 (d336d185e3f643547cbbdadd6ba4ba2082c1df79)
 ```
 
-Verify that identity against the signed source tag and its `go-sdk-release.json`,
-which also records the mirror commit. The source PR's independent model review
-retained a P2 about mutable scanner enforcement despite green source CI and OSV;
-Nitin's approval and merge do not make that model check green. Marshall then
-explicitly requested publication of the merged PR in the release chat. Preserve
-that review history in the release record and retain the remaining publisher
-gates.
+Source/security checks, staging rehearsal, mirror review, verified signed tags,
+exact source parity and clean-cache public Go proxy/checksum installation
+remain release gates. The npm/PyPI publisher separately requires independent
+approval in `package-publish`. The known-good consumer rollback is `v0.15.8`.
+After the signed release is published, install it with:
 
-The combined content digest of all 18 module inputs is
-`48bd381dea8f95f8c050881f2fed3f5e8bfba58313c90a061b028110920561d4`.
-Source/security checks, a successful staging rehearsal at the final source
-commit, verified signed tags, exact module parity, and a clean-cache Go
-proxy/checksum installation remain release gates. The package publisher
-separately requires independent approval in `package-publish`. Until
-publication, `v0.15.7` remains the consumer rollback.
+```bash
+go get github.com/mosaicos-repos/mosaic-sandbox-go@v0.15.9
+```
 
 ## Run once
 
