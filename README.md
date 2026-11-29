@@ -7,7 +7,7 @@ The Go SDK uses only the standard library and supports Go 1.22 or newer.
 Install the current release through the Go proxy:
 
 ```bash
-go get github.com/mosaicos-repos/mosaic-sandbox-go@v0.15.8
+go get github.com/mosaicos-repos/mosaic-sandbox-go@latest
 ```
 
 Set `MOSAIC_API_TOKEN` before making requests:
