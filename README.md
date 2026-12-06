@@ -16,32 +16,35 @@ Set `MOSAIC_API_TOKEN` before making requests:
 export MOSAIC_API_TOKEN='your-token'
 ```
 
-## SDK 0.15.9 release preparation
+## SDK 0.15.10 release preparation
 
-This coordinated release leaves Go behavior unchanged from `v0.15.8`.
+This coordinated release leaves Go behavior unchanged from `v0.15.9`.
 All 18 module inputs and LICENSE/NOTICE match protected Mosaic Sandbox
-source `d336d185e3f643547cbbdadd6ba4ba2082c1df79` byte for byte.
+source `91bf12cddc7d9f1ed9937b7351bf959f3f0054ab` byte for byte.
 The combined module-input content digest is
 `48bd381dea8f95f8c050881f2fed3f5e8bfba58313c90a061b028110920561d4`.
 
-The Python and TypeScript SDKs add bounded create recovery, richer retry
-errors and lifecycle settlement handling. The source release notes are in
-[SDK 0.15.9](https://github.com/mosaicos-repos/mosaic-sandbox/blob/d336d185e3f643547cbbdadd6ba4ba2082c1df79/docs/sdk-release-0.15.9.md),
-with lifecycle settlement added by source PR #2481 after those notes.
-The signed mirror `v0.15.9` tag will contain this exact provenance line:
+The coordinated Python and TypeScript release adds native async Python
+operations, batch-create APIs, jittered retries and the Python AgentEnv provider.
+Transparent create coalescing is off unless `MOSAIC_CREATE_COALESCE` is set
+truthy; batch server capabilities and organization flags still apply.
+See the source [Python README](https://github.com/mosaicos-repos/mosaic-sandbox/blob/91bf12cddc7d9f1ed9937b7351bf959f3f0054ab/python/README.md),
+[TypeScript README](https://github.com/mosaicos-repos/mosaic-sandbox/blob/91bf12cddc7d9f1ed9937b7351bf959f3f0054ab/typescript/README.md)
+and [SDK 0.15.10 notes](https://github.com/mosaicos-repos/mosaic-sandbox/blob/91bf12cddc7d9f1ed9937b7351bf959f3f0054ab/docs/sdk-release-0.15.10.md).
+The signed mirror `v0.15.10` tag will contain this exact provenance line:
 
 ```text
-Source: mosaicos-repos/mosaic-sandbox sdk-v0.15.9 (d336d185e3f643547cbbdadd6ba4ba2082c1df79)
+Source: mosaicos-repos/mosaic-sandbox sdk-v0.15.10 (91bf12cddc7d9f1ed9937b7351bf959f3f0054ab)
 ```
 
 Source/security checks, staging rehearsal, mirror review, verified signed tags,
 exact source parity and clean-cache public Go proxy/checksum installation
 remain release gates. The npm/PyPI publisher separately requires independent
-approval in `package-publish`. The known-good consumer rollback is `v0.15.8`.
+approval in `package-publish`. The known-good consumer rollback is `v0.15.9`.
 After the signed release is published, install it with:
 
 ```bash
-go get github.com/mosaicos-repos/mosaic-sandbox-go@v0.15.9
+go get github.com/mosaicos-repos/mosaic-sandbox-go@v0.15.10
 ```
 
 ## Run once
