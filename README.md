@@ -28,9 +28,8 @@ The coordinated Python and TypeScript release adds native async Python
 operations, batch-create APIs, jittered retries and the Python AgentEnv provider.
 Transparent create coalescing is off unless `MOSAIC_CREATE_COALESCE` is set
 truthy; batch server capabilities and organization flags still apply.
-See the source [Python README](https://github.com/mosaicos-repos/mosaic-sandbox/blob/91bf12cddc7d9f1ed9937b7351bf959f3f0054ab/python/README.md),
-[TypeScript README](https://github.com/mosaicos-repos/mosaic-sandbox/blob/91bf12cddc7d9f1ed9937b7351bf959f3f0054ab/typescript/README.md)
-and [SDK 0.15.10 notes](https://github.com/mosaicos-repos/mosaic-sandbox/blob/91bf12cddc7d9f1ed9937b7351bf959f3f0054ab/docs/sdk-release-0.15.10.md).
+See the public [SDK documentation](https://sandbox.mosaicos.com/docs/)
+for Python and TypeScript setup and usage.
 The signed mirror `v0.15.10` tag will contain this exact provenance line:
 
 ```text
