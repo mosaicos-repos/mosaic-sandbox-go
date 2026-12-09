@@ -16,6 +16,29 @@ Set `MOSAIC_API_TOKEN` before making requests:
 export MOSAIC_API_TOKEN='your-token'
 ```
 
+## SDK 0.15.11 release preparation
+
+The coordinated Python and TypeScript release adds direct OCI image creation.
+Go behavior and all 18 module build inputs remain unchanged from `v0.15.10`;
+this version does not add a Go image-create option. The module-input content
+digest remains
+`48bd381dea8f95f8c050881f2fed3f5e8bfba58313c90a061b028110920561d4`.
+Root LICENSE/NOTICE also match the source distribution.
+
+The signed mirror `v0.15.11` tag must bind the exact reviewed protected-main
+`sdk-v0.15.11` source commit in its `Source:` provenance line. Source/security
+checks, staging rehearsal, independent mirror review, verified signed tags,
+exact source parity and clean-cache public Go proxy/checksum installation
+remain release gates. The npm/PyPI publisher separately requires independent
+approval in `package-publish`. The known-good shared consumer rollback is
+`v0.15.9`.
+
+After the signed release is published, install it with:
+
+```bash
+go get github.com/mosaicos-repos/mosaic-sandbox-go@v0.15.11
+```
+
 ## SDK 0.15.10 release preparation
 
 This coordinated release leaves Go behavior unchanged from `v0.15.9`.
