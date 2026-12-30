@@ -422,6 +422,10 @@ func cloneRunOnceOptions(options RunOnceOptions) RunOnceOptions {
 		ttl := *options.TTLSeconds
 		options.TTLSeconds = &ttl
 	}
+	if options.DiskGB != nil {
+		diskGB := *options.DiskGB
+		options.DiskGB = &diskGB
+	}
 	if options.Persist != nil {
 		persist := *options.Persist
 		options.Persist = &persist
