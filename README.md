@@ -20,11 +20,11 @@ export MOSAIC_API_TOKEN='your-token'
 
 This coordinated patch release syncs the Go SDK `DiskGB` deep-copy fix in
 `cloneRunOnceOptions` and its regression tests (`sandbox.go`,
-`functions_test.go`) alongside the Python and TypeScript `0.15.14` SDK and CLI
-release (`mosaicos-repos/mosaic-sandbox#4182`). All 18 module build inputs and
-root LICENSE/NOTICE match the canonical Mosaic Sandbox `go/` tree byte for byte
-(module-input content digest
-`12b98fdf13c61b792a34b5ed2787f964f445db7316e3b140218d272ae3350418`).
+`function_disk_gb_test.go`) alongside the Python and TypeScript `0.15.14` SDK
+and CLI release (`mosaicos-repos/mosaic-sandbox#4182`). All 19 module build
+inputs and root LICENSE/NOTICE match the canonical Mosaic Sandbox `go/` tree
+byte for byte (module-input content digest
+`fb8b16964fabe819bb812aef4d0a07d14bea504ae1b9ce446d4d255934ade642`).
 
 The signed mirror `v0.15.14` tag must contain this exact provenance line
 referencing the protected `main` commit tagged `sdk-v0.15.14`:
