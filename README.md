@@ -16,6 +16,35 @@ Set `MOSAIC_API_TOKEN` before making requests:
 export MOSAIC_API_TOKEN='your-token'
 ```
 
+## SDK 0.15.14 release preparation
+
+This coordinated patch release syncs the Go SDK `DiskGB` deep-copy fix in
+`cloneRunOnceOptions` and its regression tests (`sandbox.go`,
+`functions_test.go`) alongside the Python and TypeScript `0.15.14` SDK and CLI
+release (`mosaicos-repos/mosaic-sandbox#4182`). All 18 module build inputs and
+root LICENSE/NOTICE match the canonical Mosaic Sandbox `go/` tree byte for byte
+(module-input content digest
+`12b98fdf13c61b792a34b5ed2787f964f445db7316e3b140218d272ae3350418`).
+
+The signed mirror `v0.15.14` tag must contain this exact provenance line
+referencing the protected `main` commit tagged `sdk-v0.15.14`:
+
+```text
+Source: mosaicos-repos/mosaic-sandbox sdk-v0.15.14 (<source-commit>)
+```
+
+Source/security checks, staging rehearsal, independent mirror review, verified
+signed tags, exact source parity and clean-cache public Go proxy/checksum
+installation remain release gates. The npm/PyPI publisher separately requires
+approval in `package-publish`. The known-good shared consumer rollback is
+`v0.15.13`.
+
+After the signed release is published, install it with:
+
+```bash
+go get github.com/mosaicos-repos/mosaic-sandbox-go@v0.15.14
+```
+
 ## SDK 0.15.13 release preparation
 
 This coordinated release syncs Go `DiskGB` create/function options and the
