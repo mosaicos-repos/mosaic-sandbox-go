@@ -22,12 +22,12 @@ This coordinated release syncs Go `DiskGB` create/function options and the
 updated dashboard auth remediation URL (`client.go`, `sandbox.go`, `types.go`)
 alongside the Python and TypeScript `0.15.13` SDK and CLI release.
 All 18 module build inputs and root LICENSE/NOTICE match protected Mosaic
-Sandbox source `8776a306991469ed279c8cfdab08cfb87625a2d7` byte for byte.
+Sandbox source `7deb82e4507a926dc97340c8cfb5d33cf6a122e4` byte for byte.
 
 The signed mirror `v0.15.13` tag must contain this exact provenance line:
 
 ```text
-Source: mosaicos-repos/mosaic-sandbox sdk-v0.15.13 (8776a306991469ed279c8cfdab08cfb87625a2d7)
+Source: mosaicos-repos/mosaic-sandbox sdk-v0.15.13 (7deb82e4507a926dc97340c8cfb5d33cf6a122e4)
 ```
 
 Source/security checks, staging rehearsal, independent mirror review, verified
