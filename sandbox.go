@@ -41,6 +41,9 @@ func createBody(options CreateOptions) map[string]any {
 		body["template"], body["memory_mb"], body["vcpu"] = template, valueOr(options.MemoryMB, 4096), valueOr(options.VCPU, 2)
 	}
 	body["enable_ssh"] = options.EnableSSH
+	if options.DiskGB != nil {
+		body["disk_gb"] = *options.DiskGB
+	}
 	if options.NetworkProfile != nil {
 		body["network_profile"] = *options.NetworkProfile
 	}
@@ -298,6 +301,7 @@ type FunctionOptions struct {
 	Region         string
 	MemoryMB       int
 	VCPU           int
+	DiskGB         *int
 	EnableSSH      bool
 	SSHPublicKey   string
 	TTLSeconds     *int
@@ -328,6 +332,7 @@ func (o FunctionOptions) runOnceOptions() RunOnceOptions {
 			Region:         o.Region,
 			MemoryMB:       o.MemoryMB,
 			VCPU:           o.VCPU,
+			DiskGB:         o.DiskGB,
 			EnableSSH:      o.EnableSSH,
 			SSHPublicKey:   o.SSHPublicKey,
 			TTLSeconds:     o.TTLSeconds,

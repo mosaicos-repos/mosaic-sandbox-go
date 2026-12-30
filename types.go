@@ -36,6 +36,7 @@ type CreateOptions struct {
 	Region         string
 	MemoryMB       int
 	VCPU           int
+	DiskGB         *int
 	EnableSSH      bool
 	SSHPublicKey   string
 	TTLSeconds     *int
