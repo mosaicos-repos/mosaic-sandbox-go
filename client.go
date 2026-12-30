@@ -101,7 +101,7 @@ func apiError(status int, body, credentialSource string) *Error {
 	requestID, _ := payload["request_id"].(string)
 	remediation, _ := payload["remediation"].(string)
 	if remediation == "" && (status == http.StatusUnauthorized || code == "invalid_api_key" || code == "missing_or_invalid_api_key") {
-		remediation = "Set MOSAIC_API_TOKEN to a valid Mosaic API key or sign in at https://sandbox.mosaicos.com/start/."
+		remediation = "Set MOSAIC_API_TOKEN to a valid Mosaic API key or sign in at https://www.mosaicos.com/dashboard."
 	}
 	err := &Error{
 		Status:           status,
