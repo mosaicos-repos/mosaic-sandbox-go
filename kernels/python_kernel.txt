@@ -1,0 +1,915 @@
+#!/usr/bin/env python3
+"""Mosaic Sandbox persistent Python code interpreter kernel (stdlib-only)."""
+import ast
+import base64
+import builtins
+import codecs
+import datetime
+import io
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+DEFAULT_DIR = "/tmp/.mosaic-code-kernel"
+MAX_REPR_BYTES = 1048576
+MAX_CELL_REPR_BYTES = 4194304
+MAX_DISPLAY_PNG_BYTES = 16777216
+MAX_STREAM_BYTES = 1048576
+OUTPUT_OVERHEAD_BYTES = 256
+TEXT_REPRS = (
+    ("html", "_repr_html_"),
+    ("svg", "_repr_svg_"),
+    ("markdown", "_repr_markdown_"),
+    ("latex", "_repr_latex_"),
+)
+
+
+class _Cell:
+    """What one cell produced, with a budget that bounds the reply size."""
+
+    def __init__(self):
+        self.artifacts = []
+        self.outputs = []
+        self.displayed_figures = {}
+        self.touched_figures = set()
+        self.truncated = False
+        self.repr_budget = MAX_CELL_REPR_BYTES
+        self.png_budget = MAX_DISPLAY_PNG_BYTES
+
+    def take(self, size):
+        if size > MAX_REPR_BYTES or size > self.repr_budget:
+            return False
+        self.repr_budget -= size
+        return True
+
+
+def _png_dimensions(data):
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        return int(w), int(h)
+    return None, None
+
+
+def _make_png_artifact(data, name=None):
+    w, h = _png_dimensions(data)
+    art = {
+        "mime_type": "image/png",
+        "format": "png",
+        "data_base64": base64.b64encode(data).decode("ascii"),
+    }
+    if name:
+        art["name"] = name
+    if w is not None and h is not None:
+        art["width"] = w
+        art["height"] = h
+    return art
+
+
+def _capture_matplotlib(cell):
+    artifacts = cell.artifacts
+    plt = sys.modules.get("matplotlib.pyplot")
+    if plt is None:
+        return
+    try:
+        fignums = list(plt.get_fignums())
+    except Exception:
+        return
+    for num in fignums:
+        try:
+            fig = plt.figure(num)
+            shown = cell.displayed_figures.get(id(fig))
+            # A figure already shown by display() is captured again only if it changed since.
+            if shown is not None and id(fig) not in cell.touched_figures:
+                continue
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", bbox_inches="tight")
+            data = buf.getvalue()
+            if data and data != shown:
+                artifacts.append(_make_png_artifact(data, name=f"figure_{len(artifacts) + 1}.png"))
+                cell.outputs.append({"text": repr(fig), "png_artifact": len(artifacts) - 1, "is_main_result": False})
+        except Exception:
+            pass
+        finally:
+            try:
+                plt.close(num)
+            except Exception:
+                pass
+
+
+def _install_plt_show_hook(active_cell_ref):
+    plt = sys.modules.get("matplotlib.pyplot")
+    if plt is None or getattr(plt, "_mosaic_show_hooked", False):
+        return
+    orig_show = getattr(plt, "show", None)
+    if not callable(orig_show):
+        return
+
+    def _mosaic_show(*args, **kwargs):
+        target = active_cell_ref[0]
+        if target is not None:
+            _capture_matplotlib(target)
+        else:
+            orig_show(*args, **kwargs)
+
+    plt.show = _mosaic_show
+    plt._mosaic_show_hooked = True
+
+
+def _capture_value_artifacts(value, artifacts):
+    if value is None:
+        return
+    pil_image_mod = sys.modules.get("PIL.Image")
+    if pil_image_mod is not None:
+        img_cls = getattr(pil_image_mod, "Image", None)
+        if img_cls is not None and isinstance(value, img_cls):
+            try:
+                buf = io.BytesIO()
+                value.save(buf, format="PNG")
+                data = buf.getvalue()
+                if data:
+                    artifacts.append(_make_png_artifact(data, name=f"image_{len(artifacts) + 1}.png"))
+                    return
+            except Exception:
+                pass
+    try:
+        raw = _call_repr(value, "_repr_png_")
+        if isinstance(raw, bytes) and raw:
+            artifacts.append(_make_png_artifact(raw, name=f"output_{len(artifacts) + 1}.png"))
+        elif isinstance(raw, str) and raw:
+            data = base64.b64decode(raw)
+            artifacts.append(_make_png_artifact(data, name=f"output_{len(artifacts) + 1}.png"))
+    except Exception:
+        pass
+
+
+def _json_value(value, limit):
+    """Return (snapshot, size); raises ValueError when it is too large or not valid JSON."""
+    if isinstance(value, str):
+        if len(value) > limit:
+            raise ValueError("representation is too large")
+        try:
+            value = json.loads(value)
+        except ValueError:
+            pass
+    parts = []
+    size = 0
+    for part in json.JSONEncoder(allow_nan=False).iterencode(value):
+        size += len(part)
+        if size > limit:
+            raise ValueError("representation is too large")
+        parts.append(part)
+    return json.loads("".join(parts)), size
+
+
+def _call_repr(value, method):
+    renderer = getattr(value, method, None)
+    if not callable(renderer):
+        return None
+    rendered = renderer()
+    if isinstance(rendered, tuple) and len(rendered) == 2 and isinstance(rendered[1], dict):
+        rendered = rendered[0]
+    return rendered
+
+
+def _render_output(value, cell, is_main):
+    """Render a value in every representation it offers, as a notebook front end would."""
+    cell.repr_budget = max(0, cell.repr_budget - OUTPUT_OVERHEAD_BYTES)
+    output = {"is_main_result": is_main}
+    omitted = []
+    count = len(cell.artifacts)
+    _capture_value_artifacts(value, cell.artifacts)
+    if len(cell.artifacts) > count:
+        size = len(cell.artifacts[count]["data_base64"])
+        if is_main or size <= cell.png_budget:
+            output["png_artifact"] = count
+            if not is_main:
+                cell.png_budget -= size
+        else:
+            del cell.artifacts[count:]
+            omitted.append("png")
+    for key, method in TEXT_REPRS:
+        try:
+            data = _call_repr(value, method)
+        except Exception:
+            continue
+        if not isinstance(data, str) or not data:
+            continue
+        if len(data) <= MAX_REPR_BYTES and cell.take(len(json.dumps(data))):
+            output[key] = data
+        else:
+            omitted.append(key)
+    try:
+        data = _call_repr(value, "_repr_json_")
+        if data is not None:
+            output["json"], size = _json_value(data, min(MAX_REPR_BYTES, cell.repr_budget))
+            cell.repr_budget -= size
+    except ValueError:
+        omitted.append("json")
+    except Exception:
+        pass
+    if omitted:
+        output["omitted"] = omitted
+    return output
+
+
+def _validate_env(env):
+    # Normalize without changing persistent process state.
+    updates = {str(k): str(v) for k, v in env.items()}
+    for key, value in updates.items():
+        if not key or "=" in key or "\x00" in key or "\x00" in value:
+            raise ValueError("environment names must be nonempty and contain no '=' or NUL; values must contain no NUL")
+        os.fsencode(key)
+        os.fsencode(value)
+    return updates
+
+
+def _apply_env(env):
+    updates = _validate_env(env)
+    previous = {key: os.environ.get(key) for key in updates}
+    try:
+        os.environ.update(updates)
+    except Exception:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        raise
+    # Python reads PYTHONPATH only at startup.
+    for entry in reversed(updates.get("PYTHONPATH", "").split(os.pathsep)):
+        if entry and entry not in sys.path:
+            sys.path.insert(0, entry)
+
+
+def _make_display(active_cell_ref):
+    def display(*objects, **_kwargs):
+        """Add each object to the cell's outputs in every representation it offers."""
+        for value in objects:
+            cell = active_cell_ref[0]
+            if cell is None:
+                return
+            if cell.repr_budget < OUTPUT_OVERHEAD_BYTES:
+                cell.truncated = True
+                return
+            figure_mod = sys.modules.get("matplotlib.figure")
+            if figure_mod is not None and isinstance(value, getattr(figure_mod, "Figure", ())):
+                value = _DisplayedFigure(value, cell)
+            output = _render_output(value, cell, False)
+            try:
+                text = repr(value)
+            except Exception:
+                text = "<unrepresentable>"
+            if len(text) <= MAX_REPR_BYTES and cell.take(len(json.dumps(text))):
+                output["text"] = text
+            else:
+                output.setdefault("omitted", []).append("text")
+            cell.outputs.append(output)
+
+    return display
+
+
+class _DisplayedFigure:
+    """A figure passed to display(), rendered as it is now and left open for the cell to draw on."""
+
+    def __init__(self, figure, cell):
+        self._figure = figure
+        self._cell = cell
+
+    def __repr__(self):
+        return repr(self._figure)
+
+    def _repr_png_(self):
+        buf = io.BytesIO()
+        self._figure.savefig(buf, format="png", bbox_inches="tight")
+        data = buf.getvalue()
+        self._cell.displayed_figures[id(self._figure)] = data
+        self._cell.touched_figures.discard(id(self._figure))
+        self._note_next_change()
+        return data
+
+    def _note_next_change(self):
+        # Saving again can move a tight layout, and a redraw clears `stale`, so neither the PNG
+        # nor that flag alone says whether the cell changed the figure after showing it.
+        figure, touched = self._figure, self._cell.touched_figures
+        previous = getattr(figure, "stale_callback", None)
+
+        def changed(target, stale):
+            if stale:
+                touched.add(id(figure))
+                figure.stale_callback = previous
+            if previous is not None:
+                previous(target, stale)
+
+        figure.stale_callback = changed
+
+
+def _install_ipython_display_hook(display):
+    """Route IPython's display() to the kernel's own."""
+    for name in ("IPython.core.display_functions", "IPython.display"):
+        mod = sys.modules.get(name)
+        if mod is not None and hasattr(mod, "display"):
+            mod.display = display
+
+
+class _StreamSink:
+    """Forwards a running cell's output to the client as newline-delimited frames."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._lock = threading.Lock()
+        self._open = True
+        self._budget = MAX_STREAM_BYTES
+
+    def send(self, stream, text):
+        if not text:
+            return
+        frame = (json.dumps({"_stream": stream, "data": text}) + "\n").encode("utf-8")
+        with self._lock:
+            # The reply carries the full output, so the client delivers whatever was not streamed.
+            if not self._open:
+                return
+            self._budget -= len(frame)
+            if self._budget < 0:
+                self._open = False
+                return
+            try:
+                self._conn.sendall(frame)
+            except OSError:
+                self._open = False
+
+    def close(self):
+        with self._lock:
+            self._open = False
+
+
+def _write_meta(meta_path, meta):
+    tmp = f"{meta_path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    os.replace(tmp, meta_path)
+
+
+def _recv_line(conn):
+    chunks = []
+    while True:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            chunks.append(chunk[:nl])
+            break
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _send_json(conn, obj):
+    try:
+        conn.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _run_daemon(context_id, kernel_dir):
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    except Exception:
+        pass
+    os.makedirs(kernel_dir, mode=0o700, exist_ok=True)
+    sock_path = os.path.join(kernel_dir, f"{context_id}.sock")
+    meta_path = os.path.join(kernel_dir, f"{context_id}.json")
+    if os.path.exists(sock_path):
+        try:
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.connect(sock_path)
+            probe.close()
+            return
+        except OSError:
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+
+    if os.getcwd() not in sys.path:
+        sys.path.insert(0, os.getcwd())
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(sock_path)
+    try:
+        os.chmod(sock_path, 0o600)
+    except OSError:
+        pass
+    server.listen(16)
+
+    created_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    meta = {
+        "id": context_id,
+        "language": "python",
+        "pid": os.getpid(),
+        "cwd": os.getcwd(),
+        "created_at": created_at,
+    }
+    _write_meta(meta_path, meta)
+
+    namespace = {"__name__": "__main__", "__builtins__": __builtins__}
+    execution_count = 0
+    initialized = False
+    active_cell_ref = [None]
+    display = _make_display(active_cell_ref)
+    namespace["display"] = display
+    should_exit = False
+
+    _orig_import = builtins.__import__
+
+    def _mosaic_import(name, globals=None, locals=None, fromlist=(), level=0):
+        mod = _orig_import(name, globals, locals, fromlist, level)
+        plt = sys.modules.get("matplotlib.pyplot")
+        if plt is not None and not getattr(plt, "_mosaic_show_hooked", False):
+            _install_plt_show_hook(active_cell_ref)
+        if "IPython.display" in sys.modules:
+            _install_ipython_display_hook(display)
+        return mod
+
+    builtins.__import__ = _mosaic_import
+
+    def _handle_sigterm(_signum, _frame):
+        nonlocal should_exit
+        should_exit = True
+        try:
+            server.close()
+        except Exception:
+            pass
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    try:
+        while not should_exit:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                break
+            with conn:
+                try:
+                    raw = _recv_line(conn)
+                except OSError:
+                    continue
+                if not raw.strip():
+                    continue
+                try:
+                    req = json.loads(raw)
+                except Exception as exc:
+                    resp = {"ok": False, "error": {"name": "ValueError", "value": f"invalid request JSON: {exc}", "traceback": ""}}
+                    _send_json(conn, resp)
+                    continue
+
+                op = req.get("op", "exec")
+                req_lang = req.get("language")
+                if req_lang and req_lang != "python" and op in ("init", "exec"):
+                    err_obj = {
+                        "name": "LanguageMismatchError",
+                        "value": f"context {context_id!r} is a python context, not {req_lang}",
+                        "traceback": "",
+                    }
+                    resp = (
+                        {
+                            "ok": False,
+                            "stdout": "",
+                            "stderr": "",
+                            "result": None,
+                            "error": err_obj,
+                            "artifacts": [],
+                            "execution_count": execution_count,
+                            "duration_ms": 0.0,
+                        }
+                        if op == "exec"
+                        else {"ok": False, "error": err_obj}
+                    )
+                    _send_json(conn, resp)
+                    continue
+                if op == "ping" or op == "init":
+                    if op == "init" and req.get("exclusive") and initialized:
+                        resp = {
+                            "ok": False,
+                            "error": {
+                                "name": "ContextExistsError",
+                                "value": f"context {context_id!r} already exists (language=python)",
+                                "traceback": "",
+                            },
+                        }
+                        _send_json(conn, resp)
+                        continue
+                    if isinstance(req.get("env"), dict):
+                        try:
+                            _validate_env(req["env"])
+                        except Exception as exc:
+                            resp = {"ok": False, "stdout": "", "stderr": "", "result": None,
+                                    "error": {"name": type(exc).__name__, "value": str(exc), "traceback": ""},
+                                    "artifacts": [], "execution_count": execution_count, "duration_ms": 0.0}
+                            _send_json(conn, resp)
+                            continue
+                    if req.get("cwd"):
+                        try:
+                            os.chdir(req["cwd"])
+                            if os.getcwd() not in sys.path:
+                                sys.path.insert(0, os.getcwd())
+                            meta["cwd"] = os.getcwd()
+                            _write_meta(meta_path, meta)
+                        except Exception as exc:
+                            resp = {"ok": False, "error": {"name": type(exc).__name__, "value": str(exc), "traceback": traceback.format_exc()}}
+                            _send_json(conn, resp)
+                            continue
+                    if isinstance(req.get("env"), dict):
+                        try:
+                            _apply_env(req["env"])
+                        except Exception as exc:
+                            resp = {"ok": False, "stdout": "", "stderr": "", "result": None,
+                                    "error": {"name": type(exc).__name__, "value": str(exc), "traceback": ""},
+                                    "artifacts": [], "execution_count": execution_count, "duration_ms": 0.0}
+                            _send_json(conn, resp)
+                            continue
+                    if op == "init":
+                        initialized = True
+                    resp = {
+                        "ok": True,
+                        "id": context_id,
+                        "language": "python",
+                        "pid": os.getpid(),
+                        "cwd": os.getcwd(),
+                        "created_at": created_at,
+                        "execution_count": execution_count,
+                    }
+                    _send_json(conn, resp)
+                    continue
+
+                if op == "shutdown":
+                    _send_json(conn, {"ok": True})
+                    should_exit = True
+                    continue
+
+                code = req.get("code", "")
+                timeout_ms = req.get("timeout_ms")
+                if isinstance(req.get("env"), dict):
+                    try:
+                        _validate_env(req["env"])
+                    except Exception as exc:
+                        resp = {"ok": False, "stdout": "", "stderr": "", "result": None,
+                                "error": {"name": type(exc).__name__, "value": str(exc), "traceback": ""},
+                                "artifacts": [], "execution_count": execution_count, "duration_ms": 0.0}
+                        _send_json(conn, resp)
+                        continue
+                if req.get("cwd"):
+                    try:
+                        os.chdir(req["cwd"])
+                        if os.getcwd() not in sys.path:
+                            sys.path.insert(0, os.getcwd())
+                        meta["cwd"] = os.getcwd()
+                        _write_meta(meta_path, meta)
+                    except Exception as exc:
+                        resp = {
+                            "ok": False,
+                            "stdout": "",
+                            "stderr": "",
+                            "result": None,
+                            "error": {"name": type(exc).__name__, "value": str(exc), "traceback": traceback.format_exc()},
+                            "artifacts": [],
+                            "execution_count": execution_count,
+                            "duration_ms": 0.0,
+                        }
+                        _send_json(conn, resp)
+                        continue
+
+                if isinstance(req.get("env"), dict):
+                    try:
+                        _apply_env(req["env"])
+                    except Exception as exc:
+                        resp = {"ok": False, "stdout": "", "stderr": "", "result": None,
+                                "error": {"name": type(exc).__name__, "value": str(exc), "traceback": ""},
+                                "artifacts": [], "execution_count": execution_count, "duration_ms": 0.0}
+                        _send_json(conn, resp)
+                        continue
+
+                initialized = True
+                execution_count += 1
+                cell = _Cell()
+                sink = _StreamSink(conn) if req.get("stream") else None
+                result_str = None
+                error_obj = None
+                captured_stdout = ""
+                captured_stderr = ""
+                active_cell_ref[0] = cell
+                _install_plt_show_hook(active_cell_ref)
+
+                started = time.perf_counter()
+                old_stdout, old_stderr = sys.stdout, sys.stderr
+                old_alarm = signal.getsignal(signal.SIGALRM)
+                r_out, w_out = os.pipe()
+                r_err, w_err = os.pipe()
+                stop_r, stop_w = os.pipe()
+                out_chunks = []
+                err_chunks = []
+
+                def _drain_pipe(fd, chunks, name):
+                    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+                    def _take(chunk):
+                        chunks.append(chunk)
+                        if sink is not None:
+                            sink.send(name, decoder.decode(chunk))
+
+                    try:
+                        while True:
+                            ready, _, _ = select.select([fd, stop_r], [], [])
+                            if stop_r in ready:
+                                for _ in range(16):
+                                    r2, _, _ = select.select([fd], [], [], 0.0)
+                                    if not r2:
+                                        break
+                                    chunk = os.read(fd, 65536)
+                                    if not chunk:
+                                        break
+                                    _take(chunk)
+                                break
+                            if fd in ready:
+                                chunk = os.read(fd, 65536)
+                                if not chunk:
+                                    break
+                                _take(chunk)
+                    except OSError:
+                        pass
+
+                out_reader = threading.Thread(target=_drain_pipe, args=(r_out, out_chunks, "stdout"), daemon=True)
+                err_reader = threading.Thread(target=_drain_pipe, args=(r_err, err_chunks, "stderr"), daemon=True)
+                out_reader.start()
+                err_reader.start()
+                saved_fd1 = os.dup(1)
+                saved_fd2 = os.dup(2)
+                out_wrapper = None
+                err_wrapper = None
+
+                class _KernelTimeout(BaseException):
+                    pass
+
+                def _on_timeout(_signum, _frame):
+                    raise _KernelTimeout(f"code execution timed out after {timeout_ms}ms")
+
+                try:
+                    try:
+                        old_stdout.flush()
+                        old_stderr.flush()
+                    except Exception:
+                        pass
+                    os.dup2(w_out, 1)
+                    os.dup2(w_err, 2)
+                    os.close(w_out)
+                    os.close(w_err)
+                    w_out = w_err = -1
+                    out_wrapper = io.TextIOWrapper(
+                        open(1, "wb", buffering=0, closefd=False),
+                        encoding="utf-8",
+                        errors="replace",
+                        line_buffering=True,
+                    )
+                    err_wrapper = io.TextIOWrapper(
+                        open(2, "wb", buffering=0, closefd=False),
+                        encoding="utf-8",
+                        errors="replace",
+                        line_buffering=True,
+                    )
+                    sys.stdout = out_wrapper
+                    sys.stderr = err_wrapper
+                    if timeout_ms and timeout_ms > 0:
+                        signal.signal(signal.SIGALRM, _on_timeout)
+                        signal.setitimer(signal.ITIMER_REAL, float(timeout_ms) / 1000.0)
+
+                    tree = ast.parse(code, filename="<cell>", mode="exec")
+                    last_val = None
+                    if tree.body and isinstance(tree.body[-1], ast.Expr):
+                        last_expr = tree.body.pop()
+                        if tree.body:
+                            exec(compile(tree, "<cell>", "exec"), namespace)
+                        expr_tree = ast.Expression(last_expr.value)
+                        ast.fix_missing_locations(expr_tree)
+                        last_val = eval(compile(expr_tree, "<cell>", "eval"), namespace)
+                    else:
+                        exec(compile(tree, "<cell>", "exec"), namespace)
+
+                    if last_val is not None:
+                        namespace["_"] = last_val
+                        output = _render_output(last_val, cell, True)
+                        result_str = repr(last_val)
+                        cell.outputs.append(output)
+
+                    _install_plt_show_hook(active_cell_ref)
+                    _capture_matplotlib(cell)
+                except BaseException as exc:
+                    if isinstance(exc, _KernelTimeout):
+                        error_obj = {
+                            "name": "TimeoutError",
+                            "value": str(exc),
+                            "traceback": traceback.format_exc(),
+                        }
+                    elif isinstance(exc, SystemExit):
+                        error_obj = {
+                            "name": "SystemExit",
+                            "value": str(exc.code),
+                            "traceback": traceback.format_exc(),
+                        }
+                    else:
+                        error_obj = {
+                            "name": type(exc).__name__,
+                            "value": str(exc),
+                            "traceback": traceback.format_exc(),
+                        }
+                    _install_plt_show_hook(active_cell_ref)
+                    _capture_matplotlib(cell)
+                finally:
+                    if timeout_ms and timeout_ms > 0:
+                        signal.setitimer(signal.ITIMER_REAL, 0.0)
+                        signal.signal(signal.SIGALRM, old_alarm)
+                    for stream in (sys.stdout, sys.stderr, out_wrapper, err_wrapper):
+                        if stream is not None:
+                            try:
+                                stream.flush()
+                            except Exception:
+                                pass
+                    sys.stdout = old_stdout
+                    sys.stderr = old_stderr
+                    for wrapper in (out_wrapper, err_wrapper):
+                        if wrapper is not None:
+                            try:
+                                wrapper.detach().close()
+                            except Exception:
+                                pass
+                    os.dup2(saved_fd1, 1)
+                    os.dup2(saved_fd2, 2)
+                    os.close(saved_fd1)
+                    os.close(saved_fd2)
+                    for fd in (w_out, w_err):
+                        if fd >= 0:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                    try:
+                        os.write(stop_w, b"x")
+                    except OSError:
+                        pass
+                    out_reader.join(timeout=1.0)
+                    err_reader.join(timeout=1.0)
+                    for fd in (r_out, r_err, stop_r, stop_w):
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    captured_stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
+                    captured_stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
+                    active_cell_ref[0] = None
+                    if sink is not None:
+                        sink.close()
+
+                duration_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                resp = {
+                    "ok": error_obj is None,
+                    "stdout": captured_stdout,
+                    "stderr": captured_stderr,
+                    "result": result_str,
+                    "error": error_obj,
+                    "artifacts": cell.artifacts,
+                    "outputs": cell.outputs,
+                    "outputs_truncated": cell.truncated,
+                    "execution_count": execution_count,
+                    "duration_ms": duration_ms,
+                }
+                _send_json(conn, resp)
+    finally:
+        try:
+            server.close()
+        except Exception:
+            pass
+        for path in (sock_path, meta_path):
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+
+
+def _connect_or_start(context_id, kernel_dir, allow_spawn=True):
+    os.makedirs(kernel_dir, mode=0o700, exist_ok=True)
+    sock_path = os.path.join(kernel_dir, f"{context_id}.sock")
+
+    def _try_connect():
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(sock_path)
+        return s
+
+    try:
+        return _try_connect()
+    except OSError:
+        pass
+
+    if allow_spawn:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--daemon", context_id, "--dir", kernel_dir],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    deadline = time.monotonic() + 5.0
+    last_err = None
+    while time.monotonic() < deadline:
+        try:
+            return _try_connect()
+        except OSError as exc:
+            last_err = exc
+            time.sleep(0.015)
+    if not allow_spawn:
+        sys.stderr.write(f"MOSAIC_KERNEL_NOT_RUNNING: {last_err}\n")
+        sys.exit(3)
+    raise RuntimeError(f"failed to start Python kernel daemon for {context_id}: {last_err}")
+
+
+def _run_client(context_id, kernel_dir, allow_spawn=True, spill_bytes=0, stream=False):
+    # A streaming client's stdin may stay open, so it reads one line, not to EOF.
+    payload = sys.stdin.readline() if stream else sys.stdin.read()
+    if not payload.strip():
+        payload = '{"op":"ping"}'
+    sock = _connect_or_start(context_id, kernel_dir, allow_spawn=allow_spawn)
+    with sock:
+        sock.sendall((payload.strip() + "\n").encode("utf-8"))
+        if stream:
+            response = ""
+            with sock.makefile("rb") as frames:
+                for frame in frames:
+                    if not frame.startswith(b'{"_stream"'):
+                        response = frame.decode("utf-8", errors="replace").rstrip("\n")
+                        break
+                    sys.stdout.write(frame.decode("utf-8"))
+                    sys.stdout.flush()
+        else:
+            response = _recv_line(sock)
+    encoded = response.encode("utf-8")
+    if spill_bytes > 0 and len(encoded) > spill_bytes:
+        spill_path = os.path.join(kernel_dir, f".reply-{os.getpid()}-{int(time.time() * 1000)}.json")
+        fd = os.open(spill_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(encoded)
+        sys.stdout.write(json.dumps({"_reply_file": spill_path}) + "\n")
+    else:
+        sys.stdout.write(response + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    args = sys.argv[1:]
+    mode = None
+    context_id = None
+    allow_spawn = True
+    spill_bytes = 0
+    stream = False
+    kernel_dir = os.environ.get("MOSAIC_CODE_KERNEL_DIR", DEFAULT_DIR)
+    i = 0
+    while i < len(args):
+        if args[i] in ("--daemon", "--client") and i + 1 < len(args):
+            mode = args[i]
+            context_id = args[i + 1]
+            i += 2
+        elif args[i] == "--dir" and i + 1 < len(args):
+            kernel_dir = args[i + 1]
+            i += 2
+        elif args[i] == "--spill-bytes" and i + 1 < len(args):
+            try:
+                spill_bytes = max(0, int(args[i + 1]))
+            except ValueError:
+                spill_bytes = 0
+            i += 2
+        elif args[i] == "--stream":
+            stream = True
+            i += 1
+        elif args[i] == "--no-spawn":
+            allow_spawn = False
+            i += 1
+        else:
+            i += 1
+    if mode == "--daemon" and context_id:
+        _run_daemon(context_id, kernel_dir)
+    elif mode == "--client" and context_id:
+        _run_client(context_id, kernel_dir, allow_spawn=allow_spawn, spill_bytes=spill_bytes, stream=stream)
+    else:
+        sys.stderr.write("usage: python_kernel.py (--daemon|--client) <context_id> [--dir <path>]\n")
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

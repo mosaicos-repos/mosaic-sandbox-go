@@ -1,0 +1,1059 @@
+#!/usr/bin/env node
+"use strict";
+// Mosaic Sandbox persistent JavaScript (Node.js) code interpreter kernel.
+const net = require("node:net");
+const vm = require("node:vm");
+const fs = require("node:fs");
+const path = require("node:path");
+const util = require("node:util");
+const cp = require("node:child_process");
+const { createRequire } = require("node:module");
+
+const DEFAULT_DIR = "/tmp/.mosaic-code-kernel";
+const MAX_REPR_BYTES = 1048576;
+const MAX_CELL_REPR_BYTES = 4194304;
+const MAX_DISPLAY_PNG_BYTES = 16777216;
+const MAX_STREAM_BYTES = 1048576;
+const OUTPUT_OVERHEAD_BYTES = 256;
+const RICH_REPRS = [
+  ["html", "_repr_html_", "text/html"],
+  ["svg", "_repr_svg_", "image/svg+xml"],
+  ["markdown", "_repr_markdown_", "text/markdown"],
+  ["latex", "_repr_latex_", "text/latex"],
+  ["json", "_repr_json_", "application/json"],
+];
+
+function pngDimensions(buf) {
+  if (Buffer.isBuffer(buf) && buf.length >= 24 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  return { width: undefined, height: undefined };
+}
+
+function makePngArtifact(buf, name) {
+  const { width, height } = pngDimensions(buf);
+  const art = { mime_type: "image/png", format: "png", data_base64: buf.toString("base64") };
+  if (name) art.name = name;
+  if (width !== undefined && height !== undefined) {
+    art.width = width;
+    art.height = height;
+  }
+  return art;
+}
+
+function captureValueArtifacts(val, artifacts) {
+  if (!val || typeof val !== "object") return;
+  if (typeof val.toBuffer === "function") {
+    try {
+      const buf = val.toBuffer("image/png");
+      if (Buffer.isBuffer(buf) && buf.length > 0) {
+        artifacts.push(makePngArtifact(buf, `figure_${artifacts.length + 1}.png`));
+        return;
+      }
+    } catch {}
+  }
+  const mime = val.mime_type || val.mimeType;
+  if (mime === "image/png") {
+    const raw = val.data_base64 || val.dataBase64 || val.data;
+    if (Buffer.isBuffer(raw) && raw.length > 0) {
+      artifacts.push(makePngArtifact(raw, val.name || `output_${artifacts.length + 1}.png`));
+    } else if (typeof raw === "string" && raw.length > 0) {
+      artifacts.push(makePngArtifact(Buffer.from(raw, "base64"), val.name || `output_${artifacts.length + 1}.png`));
+    }
+  }
+}
+
+function makeCell() {
+  return { artifacts: [], outputs: [], truncated: false, reprBudget: MAX_CELL_REPR_BYTES, pngBudget: MAX_DISPLAY_PNG_BYTES };
+}
+
+function takeRepr(cell, size) {
+  if (size > MAX_REPR_BYTES || size > cell.reprBudget) return false;
+  cell.reprBudget -= size;
+  return true;
+}
+
+function rejectNonFinite(_key, value) {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new TypeError("not valid JSON");
+  return value;
+}
+
+// Render a value in every representation it offers: `_repr_*_()` methods, or a `{ mime_type, data }` object.
+function renderOutput(val, cell, isMain) {
+  cell.reprBudget = Math.max(0, cell.reprBudget - OUTPUT_OVERHEAD_BYTES);
+  const output = { is_main_result: isMain };
+  if (!val || typeof val !== "object") return output;
+  const omitted = [];
+  const count = cell.artifacts.length;
+  captureValueArtifacts(val, cell.artifacts);
+  if (cell.artifacts.length === count) {
+    try {
+      const raw = typeof val._repr_png_ === "function" ? val._repr_png_() : undefined;
+      if (raw && raw.length > 0) {
+        cell.artifacts.push(makePngArtifact(typeof raw === "string" ? Buffer.from(raw, "base64") : Buffer.from(raw), `output_${count + 1}.png`));
+      }
+    } catch {}
+  }
+  if (cell.artifacts.length > count) {
+    const size = cell.artifacts[count].data_base64.length;
+    if (isMain || size <= cell.pngBudget) {
+      output.png_artifact = count;
+      if (!isMain) cell.pngBudget -= size;
+    } else {
+      cell.artifacts.length = count;
+      omitted.push("png");
+    }
+  }
+  for (const [key, method, mimeType] of RICH_REPRS) {
+    try {
+      let data;
+      if (typeof val[method] === "function") data = val[method]();
+      else if ((val.mime_type || val.mimeType) === mimeType) data = val.data;
+      if (data === undefined || data === null || data === "") continue;
+      if (key !== "json" && typeof data !== "string") continue;
+      if (typeof data === "string" && data.length > MAX_REPR_BYTES) {
+        omitted.push(key);
+        continue;
+      }
+      if (key === "json" && typeof data === "string") {
+        try { data = JSON.parse(data); } catch {}
+      }
+      const encoded = JSON.stringify(data, rejectNonFinite);
+      if (encoded === undefined) continue;
+      if (takeRepr(cell, Buffer.byteLength(encoded, "utf8"))) output[key] = JSON.parse(encoded);
+      else omitted.push(key);
+    } catch {
+      if (key === "json") omitted.push(key);
+    }
+  }
+  if (omitted.length > 0) output.omitted = omitted;
+  return output;
+}
+
+function inspectValue(val) {
+  return util.inspect(val, { depth: 4, colors: false });
+}
+
+function makeDisplay(cellRef) {
+  return function display(...objects) {
+    for (const val of objects) {
+      const cell = cellRef.active;
+      if (!cell) return;
+      if (cell.reprBudget < OUTPUT_OVERHEAD_BYTES) {
+        cell.truncated = true;
+        return;
+      }
+      const output = renderOutput(val, cell, false);
+      const text = inspectValue(val);
+      if (text.length <= MAX_REPR_BYTES && takeRepr(cell, Buffer.byteLength(JSON.stringify(text), "utf8"))) output.text = text;
+      else output.omitted = [...(output.omitted || []), "text"];
+      cell.outputs.push(output);
+    }
+  };
+}
+
+function makeIo() {
+  return {
+    stdout: "",
+    stderr: "",
+    sink: null,
+    write(stream, text) {
+      this[stream] += text;
+      if (this.sink) this.sink(stream, text);
+    },
+  };
+}
+
+// Forwards a running cell's output to the client. The reply carries the full
+// output, so the client delivers whatever was not streamed.
+function makeStreamSink(conn) {
+  let budget = MAX_STREAM_BYTES;
+  return (stream, text) => {
+    if (!text || budget < 0 || conn.destroyed || !conn.writable) return;
+    const frame = JSON.stringify({ _stream: stream, data: text }) + "\n";
+    budget -= Buffer.byteLength(frame, "utf8");
+    if (budget >= 0) conn.write(frame);
+  };
+}
+
+function writeMeta(metaPath, meta) {
+  const tmp = `${metaPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(meta), "utf8");
+  fs.renameSync(tmp, metaPath);
+}
+
+function formatError(err) {
+  if (err && typeof err === "object") {
+    const isTimeout = err.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" || err.name === "TimeoutError";
+    return {
+      name: isTimeout ? "TimeoutError" : String(err.name || "Error"),
+      value: String(err.message !== undefined ? err.message : err),
+      traceback: String(err.stack || err),
+    };
+  }
+  return { name: "Error", value: String(err), traceback: String(err) };
+}
+
+function wrapTopLevelAwait(code) {
+  const declNames = [];
+  const addName = (n) => {
+    if (n && /^[A-Za-z_$][\w$]*$/.test(n) && !declNames.includes(n)) declNames.push(n);
+  };
+  const extractPatternNames = (pat) => {
+    const cleaned = pat.replace(/=[^,}\]]+/g, "");
+    for (const m of cleaned.matchAll(/(?:^|[,{\[\s.])(?:\.\.\.)?([A-Za-z_$][\w$]*)(?=\s*(?:[,}\]]|$))/g)) {
+      addName(m[1]);
+    }
+  };
+  const stripComments = (s) => {
+    let out = "";
+    let q = null;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      const n = s[i + 1];
+      if (q) {
+        out += c;
+        if (c === "\\" && i + 1 < s.length) { out += n; i++; continue; }
+        if (c === q) q = null;
+        continue;
+      }
+      if (c === "'" || c === '"' || c === "`") { q = c; out += c; continue; }
+      if (c === "/" && n === "/") {
+        while (i < s.length && s[i] !== "\n") i++;
+        if (i < s.length) out += "\n";
+        continue;
+      }
+      if (c === "/" && n === "*") {
+        i += 2;
+        while (i < s.length && !(s[i] === "*" && s[i + 1] === "/")) i++;
+        i++;
+        continue;
+      }
+      out += c;
+    }
+    return out.trim();
+  };
+  const endsWithCont = (s) => /(?:[+\-*/%.,?:=&|^<>]|=>|\b(?:await|return|throw))$/.test(s);
+  const startsWithCont = (s) => /^(?:&&|\|\||\?\?|\?\.|===|!==|==|!=|<=|>=|[+\-*/%.?:&|^<>])/.test(s);
+
+  // Split into top-level statements at depth 0, respecting strings, comments, and multiline continuations.
+  const stmts = [];
+  let depth = 0;
+  let quote = null;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let start = 0;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        if (depth === 0) {
+          const before = stripComments(code.slice(start, i));
+          const after = stripComments(code.slice(i + 1));
+          if (before && !endsWithCont(before) && !startsWithCont(after)) {
+            stmts.push({ start, end: i, text: before });
+            start = i + 1;
+          }
+        }
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") { inBlockComment = false; i++; }
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "/" && next === "/") { inLineComment = true; i++; continue; }
+    if (ch === "/" && next === "*") { inBlockComment = true; i++; continue; }
+    if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
+    if (ch === "{" || ch === "(" || ch === "[") { depth++; continue; }
+    if (ch === "}" || ch === ")" || ch === "]") { if (depth > 0) depth--; continue; }
+    if (depth === 0 && ch === ";") {
+      const slice = stripComments(code.slice(start, i));
+      if (slice) stmts.push({ start, end: i, text: slice });
+      start = i + 1;
+    } else if (depth === 0 && ch === "\n") {
+      const before = stripComments(code.slice(start, i));
+      const after = stripComments(code.slice(i + 1));
+      if (before && !endsWithCont(before) && !startsWithCont(after)) {
+        stmts.push({ start, end: i, text: before });
+        start = i + 1;
+      }
+    }
+  }
+  const tail = stripComments(code.slice(start));
+  if (tail) stmts.push({ start, end: code.length, text: tail });
+
+  // Rewrite simple top-level declarations directly onto globalThis so closures and later cells share one binding.
+  const hoistedFnNames = [];
+  const rewritten = [];
+  let cursor = 0;
+  for (const st of stmts) {
+    rewritten.push(code.slice(cursor, st.start));
+    let txt = code.slice(st.start, st.end);
+    const trimmed = txt.trimStart();
+    const lead = txt.slice(0, txt.length - trimmed.length);
+    let m;
+    if ((m = trimmed.match(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/))) {
+      txt = lead + trimmed.replace(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/, "globalThis.$1 =");
+      st.isDecl = true;
+    } else if ((m = trimmed.match(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*$/))) {
+      txt = lead + `globalThis.${m[1]} = undefined`;
+      st.isDecl = true;
+    } else if ((m = trimmed.match(/^(?:const|let|var)\s*(\{[^}]*\}|\[[^\]]*\])/))) {
+      extractPatternNames(m[1]);
+      txt = lead + trimmed.replace(/^(?:const|let)\b/, "var");
+      st.isDecl = true;
+    } else if ((m = trimmed.match(/^(?:async\s+)?function\s*\*?\s+([A-Za-z_$][\w$]*)\b/))) {
+      if (!hoistedFnNames.includes(m[1])) hoistedFnNames.push(m[1]);
+      st.isDecl = true;
+    } else if ((m = trimmed.match(/^class\s+([A-Za-z_$][\w$]*)\b/))) {
+      txt = lead + `globalThis.${m[1]} = ` + trimmed;
+      st.isDecl = true;
+    }
+    st.rewrittenStart = rewritten.join("").length;
+    rewritten.push(txt);
+    st.rewrittenEnd = rewritten.join("").length;
+    cursor = st.end;
+  }
+  rewritten.push(code.slice(cursor));
+  const body = rewritten.join("");
+
+  const fnPrologue = hoistedFnNames.length
+    ? hoistedFnNames.map((n) => `globalThis.${n} = ${n};`).join("\n") + "\n"
+    : "";
+  const wrapWithHoist = (inner) => {
+    const strictLead = /^\s*["']use strict["']\s*;?/.test(inner) ? '"use strict";\n' : "";
+    return declNames.length
+      ? `(async () => {\n${strictLead}try {\n${fnPrologue}${inner}\n} finally {\n${declNames.map((n) => `  if (typeof ${n} !== "undefined") globalThis.${n} = ${n};`).join("\n")}\n}\n})()`
+      : `(async () => {\n${strictLead}${fnPrologue}${inner}\n})()`;
+  };
+
+  // Return the last top-level expression if it is not a statement or declaration.
+  if (stmts.length > 0) {
+    const last = stmts[stmts.length - 1];
+    const lastTrim = last.text.trim();
+    if (!last.isDecl && !/^(?:return|throw|if|for|while|do|switch|try|const|let|var|function|async\s+function|class|\{)\b/.test(lastTrim)) {
+      const exprBody = body.slice(0, last.rewrittenStart) + `\nreturn (${lastTrim});` + body.slice(last.rewrittenEnd);
+      const candidate = wrapWithHoist(exprBody);
+      try {
+        new vm.Script(candidate, { filename: "<cell>" });
+        return candidate;
+      } catch {}
+    }
+  }
+
+  const wrapped = wrapWithHoist(body);
+  try {
+    new vm.Script(wrapped, { filename: "<cell>" });
+    return wrapped;
+  } catch {
+    return `(async () => {\n${code}\n})()`;
+  }
+}
+
+function makeSandboxContext(cwd, ioRef, timerRef, cellRef) {
+  const customConsole = {
+    log: (...args) => { ioRef.write("stdout", util.format(...args) + "\n"); },
+    info: (...args) => { ioRef.write("stdout", util.format(...args) + "\n"); },
+    debug: (...args) => { ioRef.write("stdout", util.format(...args) + "\n"); },
+    dir: (obj, opts) => { ioRef.write("stdout", util.inspect(obj, opts) + "\n"); },
+    warn: (...args) => { ioRef.write("stderr", util.format(...args) + "\n"); },
+    error: (...args) => { ioRef.write("stderr", util.format(...args) + "\n"); },
+    trace: (...args) => { ioRef.write("stderr", util.format(...args) + "\n" + (new Error().stack || "") + "\n"); },
+    assert: (cond, ...args) => { if (!cond) ioRef.write("stderr", "Assertion failed: " + util.format(...args) + "\n"); },
+  };
+  const trackedSetTimeout = (fn, delay, ...args) => {
+    const bag = timerRef.active;
+    let id;
+    const wrapped = function (...cbArgs) {
+      if (bag) bag.timeouts.delete(id);
+      return typeof fn === "function" ? fn.apply(this, cbArgs) : fn;
+    };
+    id = setTimeout(wrapped, delay, ...args);
+    if (bag) bag.timeouts.add(id);
+    return id;
+  };
+  const trackedClearTimeout = (id) => {
+    if (timerRef.active) timerRef.active.timeouts.delete(id);
+    clearTimeout(id);
+  };
+  const trackedSetInterval = (fn, delay, ...args) => {
+    const bag = timerRef.active;
+    const id = setInterval(fn, delay, ...args);
+    if (bag) bag.intervals.add(id);
+    return id;
+  };
+  const trackedClearInterval = (id) => {
+    if (timerRef.active) timerRef.active.intervals.delete(id);
+    clearInterval(id);
+  };
+  const trackedSetImmediate = (fn, ...args) => {
+    const bag = timerRef.active;
+    let id;
+    const wrapped = function (...cbArgs) {
+      if (bag) bag.immediates.delete(id);
+      return typeof fn === "function" ? fn.apply(this, cbArgs) : fn;
+    };
+    id = setImmediate(wrapped, ...args);
+    if (bag) bag.immediates.add(id);
+    return id;
+  };
+  const trackedClearImmediate = (id) => {
+    if (timerRef.active) timerRef.active.immediates.delete(id);
+    clearImmediate(id);
+  };
+  const sandbox = {
+    console: customConsole,
+    display: makeDisplay(cellRef),
+    process,
+    Buffer,
+    setTimeout: trackedSetTimeout,
+    clearTimeout: trackedClearTimeout,
+    setInterval: trackedSetInterval,
+    clearInterval: trackedClearInterval,
+    setImmediate: trackedSetImmediate,
+    clearImmediate: trackedClearImmediate,
+    queueMicrotask,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    AbortSignal,
+    structuredClone,
+    atob,
+    btoa,
+    performance,
+    require: createRequire(path.join(cwd, "index.js")),
+    __dirname: cwd,
+    __filename: path.join(cwd, "<cell>.js"),
+  };
+  for (const key of ["fetch", "Headers", "Request", "Response", "crypto", "FormData", "Blob", "File", "ReadableStream", "WritableStream", "TransformStream"]) {
+    if (typeof globalThis[key] !== "undefined") sandbox[key] = globalThis[key];
+  }
+  sandbox.global = sandbox;
+  sandbox.globalThis = sandbox;
+  return vm.createContext(sandbox);
+}
+
+async function runDaemon(contextId, kernelDir) {
+  try { process.on("SIGHUP", () => {}); } catch {}
+  fs.mkdirSync(kernelDir, { recursive: true, mode: 0o700 });
+  const sockPath = path.join(kernelDir, `${contextId}.sock`);
+  const metaPath = path.join(kernelDir, `${contextId}.json`);
+  try {
+    const probe = await connectSocket(sockPath);
+    probe.end();
+    return;
+  } catch {}
+  try { fs.unlinkSync(sockPath); } catch {}
+
+  const createdAt = new Date().toISOString();
+  const meta = { id: contextId, language: "javascript", pid: process.pid, cwd: process.cwd(), created_at: createdAt };
+  const ioRef = makeIo();
+  const timerRef = { active: null };
+  const cellRef = { active: null };
+  const ctx = makeSandboxContext(process.cwd(), ioRef, timerRef, cellRef);
+  let executionCount = 0;
+  let initialized = false;
+
+  const cleanup = () => {
+    try { fs.unlinkSync(sockPath); } catch {}
+    try { fs.unlinkSync(metaPath); } catch {}
+  };
+
+  let chain = Promise.resolve();
+
+  async function handleRequest(req, conn) {
+    const op = req.op || "exec";
+    if (req.language && req.language !== "javascript" && (op === "init" || op === "exec")) {
+      const errObj = {
+        name: "LanguageMismatchError",
+        value: `context '${contextId}' is a javascript context, not ${req.language}`,
+        traceback: "",
+      };
+      return op === "exec"
+        ? { ok: false, stdout: "", stderr: "", result: null, error: errObj, artifacts: [], execution_count: executionCount, duration_ms: 0 }
+        : { ok: false, error: errObj };
+    }
+    if (op === "ping" || op === "init") {
+      if (op === "init" && req.exclusive && initialized) {
+        return {
+          ok: false,
+          error: {
+            name: "ContextExistsError",
+            value: `context '${contextId}' already exists (language=javascript)`,
+            traceback: "",
+          },
+        };
+      }
+      if (req.cwd) {
+        try {
+          process.chdir(req.cwd);
+          meta.cwd = process.cwd();
+          ctx.__dirname = meta.cwd;
+          ctx.__filename = path.join(meta.cwd, "<cell>.js");
+          ctx.require = createRequire(path.join(meta.cwd, "index.js"));
+          writeMeta(metaPath, meta);
+        } catch (err) {
+          return { ok: false, error: formatError(err) };
+        }
+      }
+      if (req.env && typeof req.env === "object") {
+        for (const [k, v] of Object.entries(req.env)) process.env[String(k)] = String(v);
+      }
+      if (op === "init") initialized = true;
+      return {
+        ok: true,
+        id: contextId,
+        language: "javascript",
+        pid: process.pid,
+        cwd: process.cwd(),
+        created_at: createdAt,
+        execution_count: executionCount,
+        execution_handshake: 1,
+      };
+    }
+
+    if (op === "shutdown") {
+      return { ok: true, _shutdown: true };
+    }
+
+    initialized = true;
+
+    if (req.cwd) {
+      try {
+        process.chdir(req.cwd);
+        meta.cwd = process.cwd();
+        ctx.__dirname = meta.cwd;
+        ctx.__filename = path.join(meta.cwd, "<cell>.js");
+        ctx.require = createRequire(path.join(meta.cwd, "index.js"));
+        writeMeta(metaPath, meta);
+      } catch (err) {
+        return {
+          ok: false,
+          stdout: "",
+          stderr: "",
+          result: null,
+          error: formatError(err),
+          artifacts: [],
+          execution_count: executionCount,
+          duration_ms: 0,
+        };
+      }
+    }
+    if (req.env && typeof req.env === "object") {
+      for (const [k, v] of Object.entries(req.env)) process.env[String(k)] = String(v);
+    }
+
+    executionCount += 1;
+    ioRef.stdout = "";
+    ioRef.stderr = "";
+    ioRef.sink = req.stream ? makeStreamSink(conn) : null;
+    const cell = makeCell();
+    cellRef.active = cell;
+    let resultStr = null;
+    let errorObj = null;
+    const code = String(req.code || "");
+    const timeoutMs = typeof req.timeout_ms === "number" && req.timeout_ms > 0 ? req.timeout_ms : 30000;
+    const requestedTimeoutMs = typeof req.requested_timeout_ms === "number" && req.requested_timeout_ms > 0 ? req.requested_timeout_ms : timeoutMs;
+    const started = process.hrtime.bigint();
+
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    process.stdout.write = (chunk, enc, cb) => {
+      ioRef.write("stdout", Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+      if (typeof enc === "function") enc();
+      else if (typeof cb === "function") cb();
+      return true;
+    };
+    process.stderr.write = (chunk, enc, cb) => {
+      ioRef.write("stderr", Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+      if (typeof enc === "function") enc();
+      else if (typeof cb === "function") cb();
+      return true;
+    };
+
+    const cellTimers = { timeouts: new Set(), intervals: new Set(), immediates: new Set() };
+    const cancelCellTimers = () => {
+      for (const id of cellTimers.timeouts) clearTimeout(id);
+      for (const id of cellTimers.intervals) clearInterval(id);
+      for (const id of cellTimers.immediates) clearImmediate(id);
+      cellTimers.timeouts.clear();
+      cellTimers.intervals.clear();
+      cellTimers.immediates.clear();
+    };
+    timerRef.active = cellTimers;
+
+    try {
+      let val;
+      try {
+        val = vm.runInContext(code, ctx, { filename: "<cell>", timeout: timeoutMs });
+      } catch (err) {
+        if (err && err.name === "SyntaxError" && /await/.test(String(err.message))) {
+          val = vm.runInContext(wrapTopLevelAwait(code), ctx, { filename: "<cell>", timeout: timeoutMs });
+        } else {
+          throw err;
+        }
+      }
+      if (val && typeof val.then === "function") {
+        let timer;
+        const pending = Promise.resolve(val);
+        pending.catch(() => {});
+        const remainingMs = timeoutMs - Number(process.hrtime.bigint() - started) / 1e6;
+        if (remainingMs <= 0) {
+          const te = new Error(`code execution timed out after ${requestedTimeoutMs}ms`);
+          te.name = "TimeoutError";
+          throw te;
+        }
+        val = await Promise.race([
+          pending,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              cancelCellTimers();
+              const te = new Error(`code execution timed out after ${requestedTimeoutMs}ms`);
+              te.name = "TimeoutError";
+              reject(te);
+            }, Math.ceil(remainingMs));
+          }),
+        ]).finally(() => { if (timer) clearTimeout(timer); });
+      }
+      // A resumed synchronous continuation can finish before the event loop
+      // services its timeout timer. It must not report a late success.
+      if (Number(process.hrtime.bigint() - started) / 1e6 >= timeoutMs) {
+        const te = new Error(`code execution timed out after ${requestedTimeoutMs}ms`);
+        te.name = "TimeoutError";
+        throw te;
+      }
+      if (val !== undefined) {
+        ctx._ = val;
+        // Renderers are cell code, so they run inside the VM for its timeout to stop them.
+        ctx.__mosaicRender = () => {
+          const output = renderOutput(val, cell, true);
+          resultStr = inspectValue(val);
+          cell.outputs.push(output);
+        };
+        const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
+        try {
+          vm.runInContext("__mosaicRender()", ctx, { filename: "<cell>", timeout: Math.max(1, Math.ceil(timeoutMs - elapsedMs)) });
+        } catch (err) {
+          if (!err || err.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw err;
+          const te = new Error(`code execution timed out after ${requestedTimeoutMs}ms`);
+          te.name = "TimeoutError";
+          throw te;
+        } finally {
+          delete ctx.__mosaicRender;
+        }
+      }
+    } catch (err) {
+      if (err && (err.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" || err.name === "TimeoutError")) {
+        cancelCellTimers();
+      }
+      errorObj = formatError(err);
+      if (err && err.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+        errorObj.value = `code execution timed out after ${requestedTimeoutMs}ms`;
+      }
+    } finally {
+      timerRef.active = null;
+      cellRef.active = null;
+      ioRef.sink = null;
+      process.stdout.write = origStdoutWrite;
+      process.stderr.write = origStderrWrite;
+    }
+
+    const durationMs = Math.round((Number(process.hrtime.bigint() - started) / 1e6) * 1000) / 1000;
+    return {
+      ok: errorObj === null,
+      stdout: ioRef.stdout,
+      stderr: ioRef.stderr,
+      result: resultStr,
+      error: errorObj,
+      artifacts: cell.artifacts,
+      outputs: cell.outputs,
+      outputs_truncated: cell.truncated,
+      execution_count: executionCount,
+      duration_ms: durationMs,
+    };
+  }
+
+  const server = net.createServer((conn) => {
+    conn.on("error", () => {});
+    let buf = "";
+    let queued = false;
+    let confirmStart = null;
+    conn.on("close", () => { if (confirmStart) confirmStart(false); });
+    conn.setEncoding("utf8");
+    conn.on("data", (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl === -1) return;
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      if (confirmStart) {
+        try {
+          const confirmation = JSON.parse(line);
+          confirmStart(confirmation._start === true && Number.isFinite(confirmation.timeout_ms) && confirmation.timeout_ms > 0 ? confirmation : false);
+        } catch {
+          confirmStart(false);
+        }
+        return;
+      }
+      if (queued) return;
+      queued = true;
+      chain = chain.then(async () => {
+        const sendAndClose = (payload, shutdown) => {
+          const finish = () => {
+            if (shutdown) {
+              server.close(() => { cleanup(); process.exit(0); });
+            }
+          };
+          if (conn.destroyed || !conn.writable) {
+            finish();
+            return;
+          }
+          try {
+            conn.end(JSON.stringify(payload) + "\n", finish);
+          } catch {
+            finish();
+          }
+        };
+        let req;
+        try {
+          req = JSON.parse(line);
+        } catch (err) {
+          sendAndClose({ ok: false, error: formatError(err) }, false);
+          return;
+        }
+        if (conn.destroyed || !conn.writable) return;
+        if (req.op === "ping" && req.execution_probe === true) {
+          // Keep the probed connection for execution, so a restart cannot
+          // replace the daemon between capability detection and submission.
+          // Capability discovery must not inspect mutable execution state.
+          queued = false;
+          conn.write(JSON.stringify({ ok: true, language: "javascript", execution_handshake: 1, pid: meta.pid, created_at: createdAt }) + "\n");
+          return;
+        }
+        if ((req.op || "exec") === "exec" && req.execution_handshake === 1 && (!req.language || req.language === "javascript")) {
+          // A timed-out queued client must confirm that it still wants to
+          // start. Its destructive watchdog begins only after this handshake,
+          // never while another request owns the context.
+          const confirmed = await new Promise((resolve) => {
+            const timer = setTimeout(() => confirmStart(false), 1000);
+            confirmStart = (start) => {
+              clearTimeout(timer);
+              confirmStart = null;
+              resolve(start);
+            };
+            conn.write('{"_kernel_ready":true}\n');
+          });
+          if (!confirmed || conn.destroyed || !conn.writable) {
+            sendAndClose({ ok: false, error: { name: "TimeoutError", value: "request canceled before execution", traceback: "" } }, false);
+            return;
+          }
+          const requestedTimeout = typeof req.timeout_ms === "number" && req.timeout_ms > 0 ? req.timeout_ms : 30000;
+          req.requested_timeout_ms = requestedTimeout;
+          req.timeout_ms = Math.max(1, Math.floor(Math.min(requestedTimeout, confirmed.timeout_ms)));
+          conn.write('{"_kernel_started":true}\n');
+        }
+        const resp = await handleRequest(req, conn);
+        const shutdown = Boolean(resp._shutdown);
+        if (shutdown) delete resp._shutdown;
+        sendAndClose(resp, shutdown);
+      });
+    });
+  });
+
+  process.on("SIGTERM", () => {
+    server.close(() => { cleanup(); process.exit(0); });
+  });
+
+  server.listen(sockPath, () => {
+    try { fs.chmodSync(sockPath, 0o600); } catch {}
+    writeMeta(metaPath, meta);
+  });
+}
+
+function connectSocket(sockPath) {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection(sockPath);
+    sock.once("connect", () => resolve(sock));
+    sock.once("error", reject);
+  });
+}
+
+async function connectOrStart(contextId, kernelDir, allowSpawn = true) {
+  fs.mkdirSync(kernelDir, { recursive: true, mode: 0o700 });
+  const sockPath = path.join(kernelDir, `${contextId}.sock`);
+  try {
+    return await connectSocket(sockPath);
+  } catch {}
+
+  if (allowSpawn) {
+    const child = cp.spawn(process.execPath, [__filename, "--daemon", contextId, "--dir", kernelDir], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+  }
+
+  const deadline = Date.now() + 5000;
+  let lastErr;
+  while (Date.now() < deadline) {
+    try {
+      return await connectSocket(sockPath);
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  }
+  if (!allowSpawn) {
+    process.stderr.write(`MOSAIC_KERNEL_NOT_RUNNING: ${lastErr}\n`);
+    process.exit(3);
+  }
+  throw new Error(`failed to start JavaScript kernel daemon for ${contextId}: ${lastErr}`);
+}
+
+// Process logs are read by byte offset, which can split a multi-byte character.
+function toAscii(text) {
+  return text.replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
+function resetTimedOutDaemon(contextId, kernelDir, identity) {
+  // This client is a separate process: its timer still runs if the daemon's
+  // event loop is blocked by a resumed cell. Verify the daemon identity before
+  // stopping it, rather than signaling a stale PID from an old metadata file.
+  const metaPath = path.join(kernelDir, `${contextId}.json`);
+  try {
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    if (!identity || meta.pid !== identity.pid || meta.created_at !== identity.created_at) return { reset: false, replaced: true };
+    if (meta.id !== contextId || meta.language !== "javascript" || !Number.isInteger(meta.pid) || meta.pid <= 1) return { reset: false, replaced: false };
+    const command = fs.readFileSync(`/proc/${meta.pid}/cmdline`, "utf8").split("\0");
+    const daemonArg = command.indexOf("--daemon");
+    if (!command.includes(path.resolve(__filename)) || daemonArg < 0 || command[daemonArg + 1] !== contextId) return { reset: false, replaced: false };
+    process.kill(meta.pid, "SIGKILL");
+    // A later request may create a fresh context. Do not unlink another
+    // daemon's metadata if a concurrent client has already restarted it.
+    try {
+      const current = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      if (current.pid === identity.pid && current.created_at === identity.created_at) {
+        try { fs.unlinkSync(path.join(kernelDir, `${contextId}.sock`)); } catch {}
+        try { fs.unlinkSync(metaPath); } catch {}
+      }
+    } catch {}
+    return { reset: true, replaced: false };
+  } catch {
+    return { reset: false, replaced: false };
+  }
+}
+
+function waitingTimeoutResponse(contextId) {
+  return {
+    ok: false, stdout: "", stderr: "", result: null, artifacts: [],
+    error: { name: "TimeoutError", value: `request timed out waiting for context '${contextId}'; canceled before execution`, traceback: "" },
+    execution_count: 0, duration_ms: 0, context_reset: false,
+  };
+}
+
+function probeKernelCapabilities(sock, contextId, timeoutMs) {
+  // Ping is supported by retained legacy kernels and cannot execute code.
+  // Learn the protocol before submitting a cell to an existing daemon.
+  return new Promise((resolve) => {
+    let buf = "";
+    let settled = false;
+    const timer = setTimeout(() => finish(waitingTimeoutResponse(contextId)), timeoutMs + 250);
+    const finish = (reply) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.off("data", onData);
+      sock.off("end", onEnd);
+      sock.off("error", onError);
+      if (reply.error || reply.execution_handshake !== 1) sock.destroy();
+      resolve(reply);
+    };
+    const parse = (line) => {
+      try { finish(JSON.parse(line)); }
+      catch { finish({ ok: false, error: { name: "KernelProtocolError", value: "kernel capability probe returned an invalid reply", traceback: "" } }); }
+    };
+    const onData = (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl !== -1) parse(buf.slice(0, nl));
+    };
+    const onEnd = () => { if (!settled) parse(buf.trim()); };
+    const onError = (error) => finish({ ok: false, error: formatError(error) });
+    sock.setEncoding("utf8");
+    sock.on("data", onData);
+    sock.on("end", onEnd);
+    sock.on("error", onError);
+    sock.write('{"op":"ping","execution_probe":true}\n');
+  });
+}
+
+async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0, stream = false) {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk);
+    // A streaming client's stdin may stay open, so it reads one line, not to EOF.
+    if (stream && chunk.includes(10)) break;
+  }
+  let payload = Buffer.concat(chunks).toString("utf8").trim();
+  if (!payload) payload = '{"op":"ping"}';
+  const request = JSON.parse(payload);
+  const isExecution = (request.op || "exec") === "exec";
+  const timeoutMs = typeof request.timeout_ms === "number" && request.timeout_ms > 0 ? request.timeout_ms : 30000;
+  let sock = await connectOrStart(contextId, kernelDir, allowSpawn);
+  const deadline = Date.now() + timeoutMs;
+  let response;
+  let daemonIdentity;
+  if (isExecution) {
+    const capabilities = await probeKernelCapabilities(sock, contextId, timeoutMs);
+    if (capabilities.error) {
+      response = JSON.stringify(capabilities);
+    } else if (capabilities.language && capabilities.language !== "javascript") {
+      response = JSON.stringify({ ok: false, error: { name: "LanguageMismatchError", value: `context '${contextId}' is a ${capabilities.language} context, not javascript`, traceback: "" } });
+    } else if (capabilities.execution_handshake !== 1 || !Number.isInteger(capabilities.pid) || capabilities.pid <= 1 || typeof capabilities.created_at !== "string" || !capabilities.created_at) {
+      response = JSON.stringify({ ok: false, error: { name: "KernelUpgradeRequiredError", value: `JavaScript context '${contextId}' uses an older kernel; restart the context to enable safe deadlines (restarting discards its variables)`, traceback: "" } });
+    } else {
+      daemonIdentity = { pid: capabilities.pid, created_at: capabilities.created_at };
+      request.execution_handshake = 1;
+      payload = JSON.stringify(request);
+    }
+    if (response !== undefined) sock.destroy();
+  }
+  if (response === undefined) response = await new Promise((resolve, reject) => {
+    let buf = "";
+    let timer;
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const expireWaiting = () => {
+      sock.destroy();
+      finish(null, JSON.stringify(waitingTimeoutResponse(contextId)));
+    };
+    const startWatchdog = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        const recoveryResult = resetTimedOutDaemon(contextId, kernelDir, daemonIdentity);
+        const reset = recoveryResult.reset;
+        sock.destroy();
+        const recovery = recoveryResult.replaced
+          ? `context '${contextId}' identity changed; the current context was preserved`
+          : reset
+          ? `context '${contextId}' was reset; its variables were discarded`
+          : `context '${contextId}' could not be stopped; restart it before reusing it`;
+        finish(null, JSON.stringify({
+          ok: false, stdout: "", stderr: "", result: null, artifacts: [],
+          error: { name: "TimeoutError", value: `interpreter request timed out after ${timeoutMs}ms; ${recovery}`, traceback: "" },
+          execution_count: 0, duration_ms: timeoutMs, context_reset: reset, context_replaced: recoveryResult.replaced,
+        }));
+      }, Math.max(0, deadline + 250 - Date.now()));
+    };
+    sock.setEncoding("utf8");
+    sock.on("data", (chunk) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl !== -1 && !settled) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (line === '{"_kernel_ready":true}' && isExecution) {
+          if (timer) clearTimeout(timer);
+          const remainingMs = Math.floor(deadline - Date.now());
+          if (remainingMs <= 0) {
+            expireWaiting();
+          } else {
+            // Ready reserves the serial context slot for this request. Once
+            // start is sent, execution may proceed even if its notification
+            // is delayed; recovery can no longer claim queued cancellation.
+            // A completed cell's background callback can also stall the owned
+            // context; deadline recovery explicitly reports any state reset.
+            startWatchdog();
+            sock.write(JSON.stringify({ _start: true, timeout_ms: remainingMs }) + "\n");
+          }
+        } else if (line === '{"_kernel_started":true}' && isExecution) {
+          startWatchdog();
+        } else if (stream && line.startsWith('{"_stream"')) {
+          process.stdout.write(toAscii(line + "\n"));
+        } else {
+          sock.end();
+          finish(null, line);
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+    sock.on("end", () => finish(null, buf.trim()));
+    sock.on("error", (error) => finish(error));
+    if (isExecution) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        expireWaiting();
+        return;
+      }
+      timer = setTimeout(expireWaiting, remainingMs + 250);
+    }
+    sock.write(payload + "\n");
+  });
+  if (spillBytes > 0 && Buffer.byteLength(response, "utf8") > spillBytes) {
+    const spillPath = path.join(kernelDir, `.reply-${process.pid}-${Date.now()}.json`);
+    fs.writeFileSync(spillPath, response, { encoding: "utf8", mode: 0o600 });
+    process.stdout.write(JSON.stringify({ _reply_file: spillPath }) + "\n");
+  } else {
+    process.stdout.write((stream ? toAscii(response) : response) + "\n");
+  }
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  let mode = null;
+  let contextId = null;
+  let allowSpawn = true;
+  let spillBytes = 0;
+  let stream = false;
+  let kernelDir = process.env.MOSAIC_CODE_KERNEL_DIR || DEFAULT_DIR;
+  for (let i = 0; i < args.length; i++) {
+    if ((args[i] === "--daemon" || args[i] === "--client") && i + 1 < args.length) {
+      mode = args[i];
+      contextId = args[i + 1];
+      i++;
+    } else if (args[i] === "--dir" && i + 1 < args.length) {
+      kernelDir = args[i + 1];
+      i++;
+    } else if (args[i] === "--spill-bytes" && i + 1 < args.length) {
+      const parsed = Number.parseInt(args[i + 1], 10);
+      spillBytes = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+      i++;
+    } else if (args[i] === "--stream") {
+      stream = true;
+    } else if (args[i] === "--no-spawn") {
+      allowSpawn = false;
+    }
+  }
+  if (mode === "--daemon" && contextId) {
+    runDaemon(contextId, kernelDir).catch((err) => {
+      process.stderr.write(String(err.stack || err) + "\n");
+      process.exit(1);
+    });
+  } else if (mode === "--client" && contextId) {
+    runClient(contextId, kernelDir, allowSpawn, spillBytes, stream).catch((err) => {
+      process.stderr.write(String(err.stack || err) + "\n");
+      process.exit(1);
+    });
+  } else {
+    process.stderr.write("usage: js_kernel.cjs (--daemon|--client) <context_id> [--dir <path>]\n");
+    process.exit(2);
+  }
+}
+
+main();
