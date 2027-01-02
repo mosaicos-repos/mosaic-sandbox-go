@@ -18,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -30,7 +31,8 @@ const (
 	DirCompressionGzip DirCompression = "gzip"
 	DirCompressionNone DirCompression = "none"
 
-	maxDownloadArchiveBytes = 256 * 1024 * 1024
+	maxDownloadArchiveBytes   = 256 * 1024 * 1024
+	maxDownloadArchiveEntries = 100_000
 )
 
 // SyncDirOptions configures Sandbox.SyncDir, Sandbox.UploadDir, and PackDirectory.
@@ -132,7 +134,9 @@ func validateSymlinkTarget(rootReal, linkPath, relPath string) (string, error) {
 			return "", fmt.Errorf("unsafe symlink %q -> %q resolves outside sync root", relPath, target)
 		}
 	}
-	return target, nil
+	// Tar link names use POSIX separators even when Readlink returned a
+	// native Windows path.
+	return filepath.ToSlash(target), nil
 }
 
 var posixCharClasses = map[string]string{
@@ -997,6 +1001,10 @@ func (s *Sandbox) downloadArchiveFallback(ctx context.Context, remotePath string
 }
 
 func safeMemberParts(name string) ([]string, error) {
+	return safeMemberPartsForPlatform(name, runtime.GOOS == "windows")
+}
+
+func safeMemberPartsForPlatform(name string, windows bool) ([]string, error) {
 	if name == "" || strings.ContainsRune(name, 0) || strings.Contains(name, "\\") {
 		return nil, fmt.Errorf("unsafe archive path: %q", name)
 	}
@@ -1011,6 +1019,9 @@ func safeMemberParts(name string) ([]string, error) {
 		if part == ".." {
 			return nil, fmt.Errorf("archive path escapes its destination: %q", name)
 		}
+		if windows && strings.Contains(part, ":") {
+			return nil, fmt.Errorf("archive path contains a drive or stream separator: %q", name)
+		}
 		parts = append(parts, part)
 	}
 	if len(parts) > 0 && len(parts[0]) >= 2 && parts[0][1] == ':' {
@@ -1019,7 +1030,7 @@ func safeMemberParts(name string) ([]string, error) {
 	return parts, nil
 }
 
-func ensureSafeParents(root string, parts []string) error {
+func ensureSafeParents(root string, parts []string, remainingEntries *int) error {
 	cleanRoot := filepath.Clean(root)
 	rootPrefix := cleanRoot + string(os.PathSeparator)
 	current := cleanRoot
@@ -1034,6 +1045,9 @@ func ensureSafeParents(root string, parts []string) error {
 				return fmt.Errorf("archive parent is not a safe directory: %s", current)
 			}
 		} else if errors.Is(err, os.ErrNotExist) {
+			if err := consumeArchiveEntry(remainingEntries); err != nil {
+				return err
+			}
 			if err := os.Mkdir(current, 0o700); err != nil {
 				return err
 			}
@@ -1050,8 +1064,21 @@ func ensureSafeParents(root string, parts []string) error {
 
 // SafeExtractTarGz extracts a gzip-compressed tar archive into destination,
 // rejecting path traversal, absolute paths, unsafe symlinks/hardlinks, and
-// special device/FIFO files.
+// special device/FIFO files. Expanded bytes and entries (including implicit
+// parent directories) are bounded.
 func SafeExtractTarGz(r io.Reader, destination string) error {
+	return safeExtractTarGz(r, destination, maxDownloadArchiveEntries)
+}
+
+func consumeArchiveEntry(remaining *int) error {
+	if *remaining <= 0 {
+		return errors.New("extracted archive exceeds maximum allowed entry count")
+	}
+	*remaining--
+	return nil
+}
+
+func safeExtractTarGz(r io.Reader, destination string, remainingEntries int) error {
 	requestedRoot, err := filepath.Abs(destination)
 	if err != nil {
 		return err
@@ -1092,6 +1119,9 @@ func SafeExtractTarGz(r io.Reader, destination string) error {
 		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeGNULongName || hdr.Typeflag == tar.TypeGNULongLink {
 			continue
 		}
+		if err := consumeArchiveEntry(&remainingEntries); err != nil {
+			return err
+		}
 		parts, err := safeMemberParts(hdr.Name)
 		if err != nil {
 			return err
@@ -1099,7 +1129,7 @@ func SafeExtractTarGz(r io.Reader, destination string) error {
 		if len(parts) == 0 {
 			continue
 		}
-		if err := ensureSafeParents(root, parts[:len(parts)-1]); err != nil {
+		if err := ensureSafeParents(root, parts[:len(parts)-1], &remainingEntries); err != nil {
 			return err
 		}
 		target := filepath.Join(append([]string{root}, parts...)...)
@@ -1195,6 +1225,11 @@ func publishDownloadTree(tree, destination string) error {
 	if err := relaxStagedDirModes(tree, "", &relaxed); err != nil {
 		return err
 	}
+	// Check every type conflict before publishing any staged entries, so a
+	// later conflict cannot leave an earlier local file overwritten.
+	if err := preflightDownloadTree(tree, rootDest); err != nil {
+		return err
+	}
 	var movedDirs []string
 	if err := publishDownloadTreeAt(tree, rootDest, "", &movedDirs); err != nil {
 		return err
@@ -1263,6 +1298,39 @@ func restoreMovedDirModes(rootDest string, recorded []stagedDirMode, movedDirs [
 	}
 }
 
+func preflightDownloadTree(tree, destination string) error {
+	entries, err := os.ReadDir(tree)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		src := filepath.Join(tree, entry.Name())
+		dst := filepath.Join(destination, entry.Name())
+		srcInfo, err := os.Lstat(src)
+		if err != nil {
+			return err
+		}
+		dstInfo, err := os.Lstat(dst)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		srcIsDir := srcInfo.IsDir() && srcInfo.Mode()&os.ModeSymlink == 0
+		dstIsDir := dstInfo.IsDir() && dstInfo.Mode()&os.ModeSymlink == 0
+		if srcIsDir != dstIsDir {
+			return fmt.Errorf("download path %q conflicts with an existing local file type", dst)
+		}
+		if srcIsDir {
+			if err := preflightDownloadTree(src, dst); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func publishDownloadTreeAt(tree, destination, rel string, movedDirs *[]string) error {
 	info, err := os.Lstat(destination)
 	if err != nil {
@@ -1296,12 +1364,10 @@ func publishDownloadTreeAt(tree, destination, rel string, movedDirs *[]string) e
 				}
 				continue
 			}
-			// Only remove when types clash (dir vs non-dir); otherwise let
-			// os.Rename replace atomically so a failed rename never deletes dst.
+			// Recheck conflicts in case the destination changed after preflight.
+			// Never recursively delete unrelated local descendants.
 			if srcIsDir != dstIsDir {
-				if err := os.RemoveAll(dst); err != nil {
-					return err
-				}
+				return fmt.Errorf("download path %q conflicts with an existing local file type", dst)
 			}
 		} else if !errors.Is(dstErr, os.ErrNotExist) {
 			return dstErr

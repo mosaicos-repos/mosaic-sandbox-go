@@ -220,11 +220,31 @@ def _render_output(value, cell, is_main):
     return output
 
 
+def _validate_env(env):
+    # Normalize without changing persistent process state.
+    updates = {str(k): str(v) for k, v in env.items()}
+    for key, value in updates.items():
+        if not key or "=" in key or "\x00" in key or "\x00" in value:
+            raise ValueError("environment names must be nonempty and contain no '=' or NUL; values must contain no NUL")
+        os.fsencode(key)
+        os.fsencode(value)
+    return updates
+
+
 def _apply_env(env):
-    for k, v in env.items():
-        os.environ[str(k)] = str(v)
+    updates = _validate_env(env)
+    previous = {key: os.environ.get(key) for key in updates}
+    try:
+        os.environ.update(updates)
+    except Exception:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        raise
     # Python reads PYTHONPATH only at startup.
-    for entry in reversed(str(env.get("PYTHONPATH", "")).split(os.pathsep)):
+    for entry in reversed(updates.get("PYTHONPATH", "").split(os.pathsep)):
         if entry and entry not in sys.path:
             sys.path.insert(0, entry)
 
@@ -487,6 +507,15 @@ def _run_daemon(context_id, kernel_dir):
                         }
                         _send_json(conn, resp)
                         continue
+                    if isinstance(req.get("env"), dict):
+                        try:
+                            _validate_env(req["env"])
+                        except Exception as exc:
+                            resp = {"ok": False, "stdout": "", "stderr": "", "result": None,
+                                    "error": {"name": type(exc).__name__, "value": str(exc), "traceback": ""},
+                                    "artifacts": [], "execution_count": execution_count, "duration_ms": 0.0}
+                            _send_json(conn, resp)
+                            continue
                     if req.get("cwd"):
                         try:
                             os.chdir(req["cwd"])
@@ -499,7 +528,14 @@ def _run_daemon(context_id, kernel_dir):
                             _send_json(conn, resp)
                             continue
                     if isinstance(req.get("env"), dict):
-                        _apply_env(req["env"])
+                        try:
+                            _apply_env(req["env"])
+                        except Exception as exc:
+                            resp = {"ok": False, "stdout": "", "stderr": "", "result": None,
+                                    "error": {"name": type(exc).__name__, "value": str(exc), "traceback": ""},
+                                    "artifacts": [], "execution_count": execution_count, "duration_ms": 0.0}
+                            _send_json(conn, resp)
+                            continue
                     if op == "init":
                         initialized = True
                     resp = {
@@ -519,9 +555,17 @@ def _run_daemon(context_id, kernel_dir):
                     should_exit = True
                     continue
 
-                initialized = True
                 code = req.get("code", "")
                 timeout_ms = req.get("timeout_ms")
+                if isinstance(req.get("env"), dict):
+                    try:
+                        _validate_env(req["env"])
+                    except Exception as exc:
+                        resp = {"ok": False, "stdout": "", "stderr": "", "result": None,
+                                "error": {"name": type(exc).__name__, "value": str(exc), "traceback": ""},
+                                "artifacts": [], "execution_count": execution_count, "duration_ms": 0.0}
+                        _send_json(conn, resp)
+                        continue
                 if req.get("cwd"):
                     try:
                         os.chdir(req["cwd"])
@@ -544,8 +588,16 @@ def _run_daemon(context_id, kernel_dir):
                         continue
 
                 if isinstance(req.get("env"), dict):
-                    _apply_env(req["env"])
+                    try:
+                        _apply_env(req["env"])
+                    except Exception as exc:
+                        resp = {"ok": False, "stdout": "", "stderr": "", "result": None,
+                                "error": {"name": type(exc).__name__, "value": str(exc), "traceback": ""},
+                                "artifacts": [], "execution_count": execution_count, "duration_ms": 0.0}
+                        _send_json(conn, resp)
+                        continue
 
+                initialized = True
                 execution_count += 1
                 cell = _Cell()
                 sink = _StreamSink(conn) if req.get("stream") else None

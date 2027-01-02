@@ -72,7 +72,9 @@ func (s *Sandbox) Pty() *PtyAPI {
 }
 
 // Create spawns a new interactive PTY in the sandbox and connects its WebSocket
-// stream unless options.NoConnect is true.
+// stream unless options.NoConnect is true. If attachment fails, Create deletes
+// the new PTY; if cleanup also fails, it returns the handle alongside the error
+// so the caller can retry Kill.
 func (p *PtyAPI) Create(ctx context.Context, options PtyOptions) (*Pty, error) {
 	cols := options.Cols
 	if cols <= 0 {
@@ -133,7 +135,12 @@ func (p *PtyAPI) Create(ctx context.Context, options PtyOptions) (*Pty, error) {
 	}
 	if !options.NoConnect {
 		if err := handle.Connect(ctx); err != nil {
-			return nil, err
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if cleanupErr := handle.Kill(cleanupCtx); cleanupErr != nil {
+				return handle, fmt.Errorf("connect PTY %q: %w (cleanup failed: %v; retry Kill with the returned handle)", handle.ID, err, cleanupErr)
+			}
+			return nil, fmt.Errorf("connect PTY %q (new PTY deleted): %w", handle.ID, err)
 		}
 	}
 	return handle, nil
@@ -237,6 +244,9 @@ func (p *Pty) ensureWS(ctx context.Context) (*wsConn, error) {
 	p.mu.Lock()
 	ws = p.ws
 	p.mu.Unlock()
+	if ws == nil || ws.isClosed() {
+		return nil, errors.New("PTY connection closed")
+	}
 	return ws, nil
 }
 
@@ -249,7 +259,7 @@ func (p *Pty) Write(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return ws.sendBinary(data)
+	return ws.sendFrame(ctx, wsOpBinary, data)
 }
 
 // WriteString sends UTF-8 text input to the PTY.
@@ -351,7 +361,7 @@ func (p *Pty) Resize(ctx context.Context, cols, rows int) error {
 		if err != nil {
 			return err
 		}
-		return ws.sendText(frame)
+		return ws.sendFrame(ctx, wsOpText, frame)
 	}
 	return p.sandbox.call(ctx, http.MethodPost, "/pty/"+url.PathEscape(p.ID)+"/resize", map[string]any{
 		"cols": cols,
@@ -372,7 +382,7 @@ func (p *Pty) Signal(ctx context.Context, sig string) error {
 	if err != nil {
 		return err
 	}
-	return ws.sendText(frame)
+	return ws.sendFrame(ctx, wsOpText, frame)
 }
 
 // Kill terminates the PTY session on the server and closes the local WebSocket.
@@ -440,17 +450,18 @@ func exitCodeFromSignal(sig any) (int, bool) {
 
 // wsConn is a zero-dependency RFC 6455 WebSocket client connection.
 type wsConn struct {
-	conn     net.Conn
-	writeMu  sync.Mutex
-	readMu   sync.Mutex
-	buf      []byte
-	fragOp   byte
-	fragBuf  []byte
-	closedMu sync.Mutex
-	closed   bool
+	conn       net.Conn
+	writeOnce  sync.Once
+	writeToken chan struct{}
+	readMu     sync.Mutex
+	buf        []byte
+	fragOp     byte
+	fragBuf    []byte
+	closedMu   sync.Mutex
+	closed     bool
 }
 
-func dialWebSocket(ctx context.Context, rawURL string, headers http.Header, tlsConfig *tls.Config, credentialSource string) (*wsConn, error) {
+func dialWebSocket(ctx context.Context, rawURL string, headers http.Header, tlsConfig *tls.Config, credentialSource string) (result *wsConn, resultErr error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid WebSocket URL: %w", err)
@@ -498,6 +509,28 @@ func dialWebSocket(ctx context.Context, rawURL string, headers http.Header, tlsC
 	if err != nil {
 		return nil, err
 	}
+
+	// DialContext stops owning cancellation once the socket is established.
+	// Keep the HTTP upgrade cancellable too, including cancel-only contexts.
+	cancelDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		_ = conn.Close()
+	})
+	var stopOnce sync.Once
+	stopCancellation := func() {
+		stopOnce.Do(func() {
+			if !stop() {
+				<-cancelDone
+			}
+		})
+	}
+	defer func() {
+		stopCancellation()
+		if resultErr != nil && ctx.Err() != nil {
+			resultErr = ctx.Err()
+		}
+	}()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -562,6 +595,11 @@ func dialWebSocket(ctx context.Context, rawURL string, headers http.Header, tlsC
 		return nil, errors.New("WebSocket upgrade failed: invalid Sec-WebSocket-Accept header")
 	}
 
+	stopCancellation()
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	_ = conn.SetDeadline(time.Time{})
 
 	var leftover []byte
@@ -623,9 +661,20 @@ func encodeClientFrame(opcode byte, payload []byte) ([]byte, error) {
 	return append(hdr[:offset:offset], masked...), nil
 }
 
-func (w *wsConn) sendFrame(opcode byte, payload []byte) error {
-	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
+func (w *wsConn) sendFrame(ctx context.Context, opcode byte, payload []byte) error {
+	w.writeOnce.Do(func() {
+		w.writeToken = make(chan struct{}, 1)
+		w.writeToken <- struct{}{}
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-w.writeToken:
+	}
+	defer func() { w.writeToken <- struct{}{} }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if w.isClosed() {
 		return errors.New("WebSocket is closed")
 	}
@@ -633,16 +682,34 @@ func (w *wsConn) sendFrame(opcode byte, payload []byte) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.conn.Write(frame)
-	return err
-}
-
-func (w *wsConn) sendBinary(data []byte) error {
-	return w.sendFrame(wsOpBinary, data)
-}
-
-func (w *wsConn) sendText(data []byte) error {
-	return w.sendFrame(wsOpText, data)
+	// An interrupted frame cannot be resumed safely. Close the socket on
+	// cancellation so network I/O and any other waiter are released together.
+	cancelDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		_ = w.close()
+	})
+	defer func() {
+		if !stop() {
+			<-cancelDone
+		}
+	}()
+	for len(frame) > 0 {
+		n, err := w.conn.Write(frame)
+		if err != nil {
+			_ = w.close()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		if n == 0 {
+			_ = w.close()
+			return io.ErrShortWrite
+		}
+		frame = frame[n:]
+	}
+	return ctx.Err()
 }
 
 func (w *wsConn) fillAtLeast(ctx context.Context, n int) error {
@@ -744,27 +811,28 @@ func (w *wsConn) recvMessage(ctx context.Context) (byte, []byte, error) {
 		fin, opcode, payload, err := w.readOneFrame(ctx)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				w.markClosed()
+				_ = w.close()
 				return 0, nil, io.EOF
 			}
 			return 0, nil, err
 		}
 		switch opcode {
 		case wsOpPing:
-			_ = w.sendFrame(wsOpPong, payload)
+			if err := w.sendFrame(ctx, wsOpPong, payload); err != nil {
+				return 0, nil, err
+			}
 			continue
 		case wsOpPong:
 			continue
 		case wsOpClose:
-			if !w.markClosed() {
+			if !w.isClosed() {
 				var closePayload [2]byte
 				binary.BigEndian.PutUint16(closePayload[:], 1000)
-				w.writeMu.Lock()
-				if frame, encErr := encodeClientFrame(wsOpClose, closePayload[:]); encErr == nil {
-					_, _ = w.conn.Write(frame)
-				}
-				w.writeMu.Unlock()
+				closeCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+				_ = w.sendFrame(closeCtx, wsOpClose, closePayload[:])
+				cancel()
 			}
+			_ = w.close()
 			return 0, nil, io.EOF
 		case wsOpCont:
 			if w.fragOp == 0 {
@@ -794,14 +862,10 @@ func (w *wsConn) recvMessage(ctx context.Context) (byte, []byte, error) {
 }
 
 func (w *wsConn) close() error {
-	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
-	if !w.markClosed() {
-		var closePayload [2]byte
-		binary.BigEndian.PutUint16(closePayload[:], 1000)
-		if frame, err := encodeClientFrame(wsOpClose, closePayload[:]); err == nil {
-			_, _ = w.conn.Write(frame)
-		}
+	// Local Close must interrupt a blocked writer, rather than waiting for its
+	// lock or trying to write another frame to an unresponsive peer.
+	if w.markClosed() {
+		return nil
 	}
 	return w.conn.Close()
 }

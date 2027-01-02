@@ -562,6 +562,7 @@ async function runDaemon(contextId, kernelDir) {
     let errorObj = null;
     const code = String(req.code || "");
     const timeoutMs = typeof req.timeout_ms === "number" && req.timeout_ms > 0 ? req.timeout_ms : 30000;
+    const requestedTimeoutMs = typeof req.requested_timeout_ms === "number" && req.requested_timeout_ms > 0 ? req.requested_timeout_ms : timeoutMs;
     const started = process.hrtime.bigint();
 
     const origStdoutWrite = process.stdout.write.bind(process.stdout);
@@ -605,17 +606,30 @@ async function runDaemon(contextId, kernelDir) {
         let timer;
         const pending = Promise.resolve(val);
         pending.catch(() => {});
+        const remainingMs = timeoutMs - Number(process.hrtime.bigint() - started) / 1e6;
+        if (remainingMs <= 0) {
+          const te = new Error(`code execution timed out after ${requestedTimeoutMs}ms`);
+          te.name = "TimeoutError";
+          throw te;
+        }
         val = await Promise.race([
           pending,
           new Promise((_, reject) => {
             timer = setTimeout(() => {
               cancelCellTimers();
-              const te = new Error(`code execution timed out after ${timeoutMs}ms`);
+              const te = new Error(`code execution timed out after ${requestedTimeoutMs}ms`);
               te.name = "TimeoutError";
               reject(te);
-            }, timeoutMs);
+            }, Math.ceil(remainingMs));
           }),
         ]).finally(() => { if (timer) clearTimeout(timer); });
+      }
+      // A resumed synchronous continuation can finish before the event loop
+      // services its timeout timer. It must not report a late success.
+      if (Number(process.hrtime.bigint() - started) / 1e6 >= timeoutMs) {
+        const te = new Error(`code execution timed out after ${requestedTimeoutMs}ms`);
+        te.name = "TimeoutError";
+        throw te;
       }
       if (val !== undefined) {
         ctx._ = val;
@@ -630,7 +644,7 @@ async function runDaemon(contextId, kernelDir) {
           vm.runInContext("__mosaicRender()", ctx, { filename: "<cell>", timeout: Math.max(1, Math.ceil(timeoutMs - elapsedMs)) });
         } catch (err) {
           if (!err || err.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw err;
-          const te = new Error(`code execution timed out after ${timeoutMs}ms`);
+          const te = new Error(`code execution timed out after ${requestedTimeoutMs}ms`);
           te.name = "TimeoutError";
           throw te;
         } finally {
@@ -642,6 +656,9 @@ async function runDaemon(contextId, kernelDir) {
         cancelCellTimers();
       }
       errorObj = formatError(err);
+      if (err && err.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+        errorObj.value = `code execution timed out after ${requestedTimeoutMs}ms`;
+      }
     } finally {
       timerRef.active = null;
       cellRef.active = null;
@@ -668,6 +685,9 @@ async function runDaemon(contextId, kernelDir) {
   const server = net.createServer((conn) => {
     conn.on("error", () => {});
     let buf = "";
+    let queued = false;
+    let confirmStart = null;
+    conn.on("close", () => { if (confirmStart) confirmStart(false); });
     conn.setEncoding("utf8");
     conn.on("data", (chunk) => {
       buf += chunk;
@@ -675,6 +695,17 @@ async function runDaemon(contextId, kernelDir) {
       if (nl === -1) return;
       const line = buf.slice(0, nl);
       buf = buf.slice(nl + 1);
+      if (confirmStart) {
+        try {
+          const confirmation = JSON.parse(line);
+          confirmStart(confirmation._start === true && Number.isFinite(confirmation.timeout_ms) && confirmation.timeout_ms > 0 ? confirmation : false);
+        } catch {
+          confirmStart(false);
+        }
+        return;
+      }
+      if (queued) return;
+      queued = true;
       chain = chain.then(async () => {
         const sendAndClose = (payload, shutdown) => {
           const finish = () => {
@@ -698,6 +729,29 @@ async function runDaemon(contextId, kernelDir) {
         } catch (err) {
           sendAndClose({ ok: false, error: formatError(err) }, false);
           return;
+        }
+        if (conn.destroyed || !conn.writable) return;
+        if ((req.op || "exec") === "exec") {
+          // A timed-out queued client must confirm that it still wants to
+          // start. Its destructive watchdog begins only after this handshake,
+          // never while another request owns the context.
+          const confirmed = await new Promise((resolve) => {
+            const timer = setTimeout(() => confirmStart(false), 1000);
+            confirmStart = (start) => {
+              clearTimeout(timer);
+              confirmStart = null;
+              resolve(start);
+            };
+            conn.write('{"_kernel_ready":true}\n');
+          });
+          if (!confirmed || conn.destroyed || !conn.writable) {
+            sendAndClose({ ok: false, error: { name: "TimeoutError", value: "request canceled before execution", traceback: "" } }, false);
+            return;
+          }
+          const requestedTimeout = typeof req.timeout_ms === "number" && req.timeout_ms > 0 ? req.timeout_ms : 30000;
+          req.requested_timeout_ms = requestedTimeout;
+          req.timeout_ms = Math.max(1, Math.floor(Math.min(requestedTimeout, confirmed.timeout_ms)));
+          conn.write('{"_kernel_started":true}\n');
         }
         const resp = await handleRequest(req, conn);
         const shutdown = Boolean(resp._shutdown);
@@ -762,6 +816,33 @@ function toAscii(text) {
   return text.replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 }
 
+function resetTimedOutDaemon(contextId, kernelDir) {
+  // This client is a separate process: its timer still runs if the daemon's
+  // event loop is blocked by a resumed cell. Verify the daemon identity before
+  // stopping it, rather than signaling a stale PID from an old metadata file.
+  const metaPath = path.join(kernelDir, `${contextId}.json`);
+  try {
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    if (meta.id !== contextId || meta.language !== "javascript" || !Number.isInteger(meta.pid) || meta.pid <= 1) return false;
+    const command = fs.readFileSync(`/proc/${meta.pid}/cmdline`, "utf8").split("\0");
+    const daemonArg = command.indexOf("--daemon");
+    if (!command.includes(path.resolve(__filename)) || daemonArg < 0 || command[daemonArg + 1] !== contextId) return false;
+    process.kill(meta.pid, "SIGKILL");
+    // A later request may create a fresh context. Do not unlink another
+    // daemon's metadata if a concurrent client has already restarted it.
+    try {
+      const current = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      if (current.pid === meta.pid) {
+        try { fs.unlinkSync(path.join(kernelDir, `${contextId}.sock`)); } catch {}
+        try { fs.unlinkSync(metaPath); } catch {}
+      }
+    } catch {}
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0, stream = false) {
   const chunks = [];
   for await (const chunk of process.stdin) {
@@ -774,22 +855,72 @@ async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0
   const sock = await connectOrStart(contextId, kernelDir, allowSpawn);
   const response = await new Promise((resolve, reject) => {
     let buf = "";
+    let timer;
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const request = JSON.parse(payload);
+    const isExecution = (request.op || "exec") === "exec";
+    const timeoutMs = typeof request.timeout_ms === "number" && request.timeout_ms > 0 ? request.timeout_ms : 30000;
+    const deadline = Date.now() + timeoutMs;
+    const expireWaiting = () => {
+      sock.destroy();
+      finish(null, JSON.stringify({
+        ok: false, stdout: "", stderr: "", result: null, artifacts: [],
+        error: { name: "TimeoutError", value: `request timed out waiting for context '${contextId}'; canceled before execution`, traceback: "" },
+        execution_count: 0, duration_ms: 0, context_reset: false,
+      }));
+    };
+    const startWatchdog = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        const reset = resetTimedOutDaemon(contextId, kernelDir);
+        sock.destroy();
+        const recovery = reset
+          ? `context '${contextId}' was reset; its variables were discarded`
+          : `context '${contextId}' could not be stopped; restart it before reusing it`;
+        finish(null, JSON.stringify({
+          ok: false, stdout: "", stderr: "", result: null, artifacts: [],
+          error: { name: "TimeoutError", value: `code execution timed out after ${timeoutMs}ms; ${recovery}`, traceback: "" },
+          execution_count: 0, duration_ms: timeoutMs, context_reset: reset,
+        }));
+      }, Math.max(0, deadline - Date.now()) + 250);
+    };
     sock.setEncoding("utf8");
     sock.on("data", (chunk) => {
       buf += chunk;
       let nl = buf.indexOf("\n");
-      while (stream && nl !== -1 && buf.startsWith('{"_stream"')) {
-        process.stdout.write(toAscii(buf.slice(0, nl + 1)));
+      while (nl !== -1 && !settled) {
+        const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
+        if (line === '{"_kernel_ready":true}' && isExecution) {
+          if (timer) clearTimeout(timer);
+          const remainingMs = Math.floor(deadline - Date.now());
+          if (remainingMs <= 0) {
+            expireWaiting();
+          } else {
+            timer = setTimeout(expireWaiting, remainingMs + 250);
+            sock.write(JSON.stringify({ _start: true, timeout_ms: remainingMs }) + "\n");
+          }
+        } else if (line === '{"_kernel_started":true}' && isExecution) {
+          startWatchdog();
+        } else if (stream && line.startsWith('{"_stream"')) {
+          process.stdout.write(toAscii(line + "\n"));
+        } else {
+          sock.end();
+          finish(null, line);
+        }
         nl = buf.indexOf("\n");
       }
-      if (nl !== -1) {
-        sock.end();
-        resolve(buf.slice(0, nl));
-      }
     });
-    sock.on("end", () => resolve(buf.trim()));
-    sock.on("error", reject);
+    sock.on("end", () => finish(null, buf.trim()));
+    sock.on("error", (error) => finish(error));
+    if (isExecution) timer = setTimeout(expireWaiting, timeoutMs + 250);
     sock.write(payload + "\n");
   });
   if (spillBytes > 0 && Buffer.byteLength(response, "utf8") > spillBytes) {

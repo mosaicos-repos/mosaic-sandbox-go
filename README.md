@@ -19,17 +19,21 @@ export MOSAIC_API_TOKEN='your-token'
 ## SDK 0.15.15 release preparation
 
 This coordinated release adds Go PTY sessions, the code interpreter and its
-embedded Python/JavaScript kernels, Cloud Browser, and directory sync. All
-29 module build inputs, including tests and embedded assets, and root
-LICENSE/NOTICE match the canonical Mosaic Sandbox `go/` tree byte for byte.
-The module-input content digest is
-`37ca76678b0f3b960004939d290998de628d5befd0f3f995ea888415f8313d69`.
+embedded Python/JavaScript kernels, Cloud Browser, and directory sync. It also
+preserves the structured payment/scope error fields reviewed in mirror PR #28
+and includes the PTY, directory, and interpreter corrections reviewed in
+canonical `mosaicos-repos/mosaic-sandbox#4333`.
 
-The release operator resolves the final protected-main source commit after
-`mosaicos-repos/mosaic-sandbox#4330` merges, rechecks exact Go source parity,
-and records that full commit in the signed `v0.15.15` tag's `Source:` line
-alongside the canonical `sdk-v0.15.15` tag. This preparation does not select
-that final source commit.
+This is a preview synchronization of all 32 module build inputs, tests,
+embedded assets, and root LICENSE/NOTICE from canonical PR #4333 head
+`fe0a1873addbbd0f75e9ad7a0c8cac2e4dbe0bfc`. Its module-input content digest is
+`d466a87fdf97c2b6b25dcece736776ae8499e36822e36048851ca102826275c7`.
+
+The final release source is not selected by this preview. After canonical
+PR #4333 merges, the release operator resolves the protected-main commit,
+rechecks exact Go source parity, and records that full commit in the signed
+`v0.15.15` tag's `Source:` line alongside canonical `sdk-v0.15.15`. Do not merge
+or tag this preview before those source and parity gates pass.
 
 Source/security checks, staging rehearsal, independent mirror review, verified
 signed tags, and clean-cache public Go proxy/checksum installation remain
