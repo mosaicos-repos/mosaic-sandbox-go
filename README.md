@@ -26,8 +26,8 @@ canonical `mosaicos-repos/mosaic-sandbox#4333` and recovery follow-up #4334.
 
 This is a preview synchronization of all 32 module build inputs, tests,
 embedded assets, and root LICENSE/NOTICE from canonical PR #4334 head
-`ce0933223c209bb25cc33bbb08ffddddcf374b72`. Its module-input content digest is
-`fe3469aa00c6de693a4bd19c9f177338420e0e0d8b3dd5300c377f9e78e1f9b9`.
+`3a023350398bc42b453501cd9a2c1a00b04f744a`. Its module-input content digest is
+`4b6be957d9cbd45cf52ddbd75ad1af707158bff011bdfc4e016a8d5e508f9ba9`.
 
 The final release source is not selected by this preview. After canonical
 PR #4334 merges, the release operator resolves the protected-main commit,

@@ -4,7 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,6 +40,36 @@ func TestDownloadTypeConflictPreservesAllLocalFiles(t *testing.T) {
 		if err != nil || string(got) != want {
 			t.Fatalf("local %s changed: %q, %v", rel, got, err)
 		}
+	}
+}
+
+func TestArchiveLargerThanScannerLimitUsesBoundedRanges(t *testing.T) {
+	archive := make([]byte, 9*1024*1024+17)
+	for i := range archive {
+		archive[i] = byte(i % 251)
+	}
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("stream") != "1" {
+			t.Error("archive request did not select streaming")
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		encoder := json.NewEncoder(w)
+		// Match edge/src/archives.ts: each range is at most 1 MiB raw.
+		const chunkBytes = 1024 * 1024
+		for offset := 0; offset < len(archive); offset += chunkBytes {
+			end := min(offset+chunkBytes, len(archive))
+			if err := encoder.Encode(map[string]any{
+				"content_base64": base64.StdEncoding.EncodeToString(archive[offset:end]),
+				"offset":         offset, "size": end - offset, "total_size": len(archive),
+				"version": "ordinary-fixture", "eof": end == len(archive),
+			}); err != nil {
+				return
+			}
+		}
+	}))
+	got, err := (&Sandbox{ID: "sb", client: client}).fetchArchiveBytes(context.Background(), "/workspace")
+	if err != nil || !bytes.Equal(got, archive) {
+		t.Fatalf("multi-range archive: bytes=%d, err=%v", len(got), err)
 	}
 }
 

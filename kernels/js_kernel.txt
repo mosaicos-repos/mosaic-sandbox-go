@@ -956,7 +956,7 @@ async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0
           : `context '${contextId}' could not be stopped; restart it before reusing it`;
         finish(null, JSON.stringify({
           ok: false, stdout: "", stderr: "", result: null, artifacts: [],
-          error: { name: "TimeoutError", value: `code execution timed out after ${timeoutMs}ms; ${recovery}`, traceback: "" },
+          error: { name: "TimeoutError", value: `interpreter request timed out after ${timeoutMs}ms; ${recovery}`, traceback: "" },
           execution_count: 0, duration_ms: timeoutMs, context_reset: reset, context_replaced: recoveryResult.replaced,
         }));
       }, Math.max(0, deadline + 250 - Date.now()));
@@ -977,6 +977,8 @@ async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0
             // Ready reserves the serial context slot for this request. Once
             // start is sent, execution may proceed even if its notification
             // is delayed; recovery can no longer claim queued cancellation.
+            // A completed cell's background callback can also stall the owned
+            // context; deadline recovery explicitly reports any state reset.
             startWatchdog();
             sock.write(JSON.stringify({ _start: true, timeout_ms: remainingMs }) + "\n");
           }

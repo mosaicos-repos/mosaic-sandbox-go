@@ -30,7 +30,7 @@ func TestJavaScriptResumedCellDeadlineResetsContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		for _, id := range []string{"review", "unnotified", "replacement"} {
+		for _, id := range []string{"review", "unnotified", "replacement", "background"} {
 			var meta struct {
 				PID int `json:"pid"`
 			}
@@ -173,6 +173,50 @@ func TestJavaScriptResumedCellDeadlineResetsContext(t *testing.T) {
 		}
 		if result["context_reset"] != true {
 			t.Fatalf("confirmed work escaped watchdog while notification was delayed: %v", result)
+		}
+	})
+	t.Run("authorized slot stalled by completed callback reports reset", func(t *testing.T) {
+		// Invoke a prior completed cell's bounded callback immediately after
+		// ready, before the daemon can consume this request's confirmation.
+		ready := "conn.write('{\"_kernel_ready\":true}\\n');"
+		fixture := strings.Replace(jsKernelScript, ready, ready+`
+            if (ctx.pendingCompletedCallback) {
+              const callback = ctx.pendingCompletedCallback;
+              delete ctx.pendingCompletedCallback;
+              callback();
+            }`, 1)
+		if fixture == jsKernelScript {
+			t.Fatal("ready callback fixture did not match")
+		}
+		callbackScript := filepath.Join(dir, "callback-reserved.cjs")
+		if err := os.WriteFile(callbackScript, []byte(fixture), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := func(input string) map[string]any {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, node, callbackScript, "--client", "background", "--dir", dir)
+			command.Stdin = strings.NewReader(input)
+			output, err := command.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result map[string]any
+			if err := json.Unmarshal(output, &result); err != nil {
+				t.Fatal(err)
+			}
+			return result
+		}
+		initial := run(`{"code":"globalThis.retained = 42; globalThis.pendingCompletedCallback = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 650); retained","timeout_ms":2000}`)
+		if initial["ok"] != true {
+			t.Fatalf("completed callback setup: %v", initial)
+		}
+		result := run(`{"code":"retained","timeout_ms":80}`)
+		detail, _ := result["error"].(map[string]any)
+		message, _ := detail["value"].(string)
+		if result["context_reset"] != true || detail["name"] != "TimeoutError" || !strings.Contains(message, "variables were discarded") || strings.Contains(message, "before execution") {
+			t.Fatalf("owned unresponsive context was not explicitly reset: %v", result)
 		}
 	})
 	t.Run("replacement daemon identity is preserved", func(t *testing.T) {

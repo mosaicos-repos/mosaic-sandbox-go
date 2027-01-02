@@ -925,6 +925,8 @@ func (s *Sandbox) fetchArchiveBytes(ctx context.Context, remotePath string) ([]b
 
 	var out bytes.Buffer
 	scanner := bufio.NewScanner(resp.Body)
+	// Archive streaming emits at most 1 MiB raw ranges. This bounded line
+	// buffer allows base64/metadata overhead without accepting unbounded input.
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	var offset int64
 	eof := false
