@@ -16,6 +16,32 @@ Set `MOSAIC_API_TOKEN` before making requests:
 export MOSAIC_API_TOKEN='your-token'
 ```
 
+## SDK 0.15.15 release preparation
+
+This coordinated release adds Go PTY sessions, the code interpreter and its
+embedded Python/JavaScript kernels, Cloud Browser, and directory sync. All
+29 module build inputs, including tests and embedded assets, and root
+LICENSE/NOTICE match the canonical Mosaic Sandbox `go/` tree byte for byte.
+The module-input content digest is
+`37ca76678b0f3b960004939d290998de628d5befd0f3f995ea888415f8313d69`.
+
+The release operator resolves the final protected-main source commit after
+`mosaicos-repos/mosaic-sandbox#4330` merges, rechecks exact Go source parity,
+and records that full commit in the signed `v0.15.15` tag's `Source:` line
+alongside the canonical `sdk-v0.15.15` tag. This preparation does not select
+that final source commit.
+
+Source/security checks, staging rehearsal, independent mirror review, verified
+signed tags, and clean-cache public Go proxy/checksum installation remain
+release gates. The npm/PyPI publisher separately requires approval in
+`package-publish`. The known-good shared consumer rollback is `v0.15.14`.
+
+After the signed release is published, install it with:
+
+```bash
+go get github.com/mosaicos-repos/mosaic-sandbox-go@v0.15.15
+```
+
 ## SDK 0.15.14 release preparation
 
 This coordinated patch release syncs the Go SDK `DiskGB` deep-copy fix in

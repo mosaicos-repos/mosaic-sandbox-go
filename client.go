@@ -20,7 +20,6 @@ import (
 
 var (
 	ErrAuthentication      = errors.New("authentication failed")
-	ErrPaymentRequired     = errors.New("payment required")
 	ErrPermission          = errors.New("permission denied")
 	ErrNotFound            = errors.New("not found")
 	ErrTimeout             = errors.New("request timed out")
@@ -41,10 +40,6 @@ type Error struct {
 	Message            string
 	RequestID          string
 	Remediation        string
-	RequiredScope      string
-	DocsURL            string
-	BillingURL         string
-	Retryable          *bool
 	CredentialSource   string
 	SupportedTemplates []string
 	SupportedShape     map[string]any
@@ -71,14 +66,8 @@ func (e *Error) Error() string {
 	if e.Status != 0 {
 		text = fmt.Sprintf("Mosaic request failed (%d%s): %s", e.Status, code, message)
 	}
-	if e.RequiredScope != "" && !strings.Contains(text, e.RequiredScope) && !strings.Contains(e.Remediation, e.RequiredScope) {
-		text += fmt.Sprintf(" This request requires the `%s` scope; use a credential that includes it or ask an organization administrator.", e.RequiredScope)
-	}
 	if e.Remediation != "" && !strings.Contains(text, e.Remediation) {
 		text += " " + e.Remediation
-	}
-	if e.RequestID != "" && !strings.Contains(text, e.RequestID) {
-		text += fmt.Sprintf(" (request_id: %s)", e.RequestID)
 	}
 	if e.cause != nil {
 		text += ": " + e.cause.Error()
@@ -123,18 +112,6 @@ func apiError(status int, body, credentialSource string) *Error {
 		CredentialSource: credentialSource,
 		Body:             body,
 	}
-	if scope, ok := payload["required_scope"].(string); ok {
-		err.RequiredScope = strings.TrimSpace(scope)
-	}
-	if docsURL, ok := payload["docs_url"].(string); ok {
-		err.DocsURL = strings.TrimSpace(docsURL)
-	}
-	if billingURL, ok := payload["billing_url"].(string); ok {
-		err.BillingURL = strings.TrimSpace(billingURL)
-	}
-	if retryable, ok := payload["retryable"].(bool); ok {
-		err.Retryable = &retryable
-	}
 	if values, ok := payload["supported_templates"].([]any); ok {
 		for _, value := range values {
 			if object, ok := value.(map[string]any); ok {
@@ -156,8 +133,6 @@ func apiError(status int, body, credentialSource string) *Error {
 	switch {
 	case status == 401 || code == "invalid_api_key" || code == "missing_or_invalid_api_key":
 		err.category = ErrAuthentication
-	case status == 402:
-		err.category = ErrPaymentRequired
 	case status == 403 || code == "forbidden" || code == "insufficient_scope":
 		err.category = ErrPermission
 	case status == 404:
@@ -307,8 +282,8 @@ func replayable(method, path string) bool {
 	return replayablePattern.MatchString(path) || idempotentPostPattern.MatchString(path)
 }
 
-var replayablePattern = regexp.MustCompile(`^/v1/(sandboxes|sandboxes/async|run|volumes|environments|snapshots/[^/]+/replicas|sandboxes/[^/]+/(fork|snapshots|previews|fanout))(\?|$)`)
-var idempotentPostPattern = regexp.MustCompile(`^/v1/sandboxes/[^/]+/resume(\?|$)`)
+var replayablePattern = regexp.MustCompile(`^/v1/(sandboxes|sandboxes/async|run|volumes|environments|browsers|browsers/[^/]+/fork|snapshots/[^/]+/replicas|sandboxes/[^/]+/(fork|snapshots|previews|fanout))(\?|$)`)
+var idempotentPostPattern = regexp.MustCompile(`^/v1/(sandboxes|browsers)/[^/]+/resume(\?|$)`)
 
 var retryableStatuses = map[int]bool{429: true, 500: true, 502: true, 503: true, 504: true}
 var destroyRetryDelays = []time.Duration{
