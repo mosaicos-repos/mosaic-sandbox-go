@@ -307,8 +307,8 @@ func replayable(method, path string) bool {
 	return replayablePattern.MatchString(path) || idempotentPostPattern.MatchString(path)
 }
 
-var replayablePattern = regexp.MustCompile(`^/v1/(sandboxes|sandboxes/async|run|volumes|environments|snapshots/[^/]+/replicas|sandboxes/[^/]+/(fork|snapshots|previews|fanout))(\?|$)`)
-var idempotentPostPattern = regexp.MustCompile(`^/v1/sandboxes/[^/]+/resume(\?|$)`)
+var replayablePattern = regexp.MustCompile(`^/v1/(sandboxes|sandboxes/async|run|volumes|environments|browsers|browsers/[^/]+/fork|snapshots/[^/]+/replicas|sandboxes/[^/]+/(fork|snapshots|previews|fanout))(\?|$)`)
+var idempotentPostPattern = regexp.MustCompile(`^/v1/(sandboxes|browsers)/[^/]+/resume(\?|$)`)
 
 var retryableStatuses = map[int]bool{429: true, 500: true, 502: true, 503: true, 504: true}
 var destroyRetryDelays = []time.Duration{

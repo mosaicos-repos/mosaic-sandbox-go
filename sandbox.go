@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -492,6 +493,8 @@ type Sandbox struct {
 	Reused  bool
 	Resumed bool
 	client  *Client
+	codeMu  sync.Mutex
+	code    *CodeInterpreter
 }
 
 func (s *Sandbox) call(ctx context.Context, method, suffix string, body any, key string, output any) error {
@@ -745,6 +748,60 @@ func (f *Files) Read(ctx context.Context, path string) ([]byte, error) {
 func (f *Files) ReadString(ctx context.Context, path string) (string, error) {
 	content, err := f.Read(ctx, path)
 	return string(content), err
+}
+
+// readAll reads a potentially multi-megabyte file using bounded 8 MiB ranged
+// requests up to maxBytes so files larger than the single-response 8 MiB limit
+// succeed without risking unbounded memory allocation.
+func (f *Files) readAll(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
+	const maxChunk int64 = 8 * 1024 * 1024
+	var out []byte
+	var offset int64
+	var version string
+	for {
+		reqLen := maxChunk
+		if maxBytes > 0 {
+			remaining := maxBytes - int64(len(out))
+			if remaining < 0 {
+				return nil, fmt.Errorf("file %q exceeds maximum allowed size (%d bytes)", path, maxBytes)
+			}
+			if remaining+1 < reqLen {
+				reqLen = remaining + 1
+			}
+		}
+		suffix := fmt.Sprintf("?path=%s&offset=%d&length=%d", url.QueryEscape(path), offset, reqLen)
+		if f.user != "" {
+			suffix += "&user=" + url.QueryEscape(f.user)
+		}
+		if version != "" {
+			suffix += "&version=" + url.QueryEscape(version)
+		}
+		var value struct {
+			ContentBase64 string `json:"content_base64"`
+			EOF           *bool  `json:"eof"`
+			Version       string `json:"version"`
+		}
+		if err := f.sandbox.call(ctx, http.MethodGet, "/files/content"+suffix, nil, "", &value); err != nil {
+			return nil, err
+		}
+		chunk, err := base64.StdEncoding.DecodeString(value.ContentBase64)
+		if err != nil {
+			return nil, err
+		}
+		if maxBytes > 0 && int64(len(out))+int64(len(chunk)) > maxBytes {
+			return nil, fmt.Errorf("file %q exceeds maximum allowed size (%d bytes)", path, maxBytes)
+		}
+		out = append(out, chunk...)
+		if value.Version != "" {
+			version = value.Version
+		}
+		// Stop on explicit EOF, legacy single-shot responses (no eof field),
+		// or an empty non-EOF chunk to avoid an infinite loop.
+		if value.EOF == nil || *value.EOF || len(chunk) == 0 {
+			return out, nil
+		}
+		offset += int64(len(chunk))
+	}
 }
 
 func (f *Files) Write(ctx context.Context, path string, content []byte) (int64, error) {
