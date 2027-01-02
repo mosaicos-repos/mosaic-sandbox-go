@@ -1,9 +1,12 @@
 package mosaic
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,6 +62,90 @@ func TestJavaScriptResumedCellDeadlineResetsContext(t *testing.T) {
 	if initial["ok"] != true {
 		t.Fatalf("initial cell: %v", initial)
 	}
+	legacyRequest := func(payload map[string]any) map[string]any {
+		t.Helper()
+		conn, err := net.DialTimeout("unix", filepath.Join(dir, "review.sock"), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		data, _ := json.Marshal(payload)
+		if _, err := io.WriteString(conn, string(data)+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		line, err := bufio.NewReader(conn).ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result map[string]any
+		if err := json.Unmarshal(line, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	// Old clients do not opt into the handshake and must see a final reply.
+	legacy := legacyRequest(map[string]any{"op": "exec", "language": "javascript", "code": "saved", "timeout_ms": 2000})
+	if legacy["ok"] != true || legacy["result"] != "42" {
+		t.Fatalf("legacy client did not receive a final reply: %v", legacy)
+	}
+	wrongLanguage := legacyRequest(map[string]any{"op": "exec", "language": "python", "code": "print(42)"})
+	if detail, _ := wrongLanguage["error"].(map[string]any); detail["name"] != "LanguageMismatchError" {
+		t.Fatalf("wrong language received a control/success frame: %v", wrongLanguage)
+	}
+	t.Run("legacy daemon accepts no submitted code", func(t *testing.T) {
+		listener, err := net.Listen("unix", filepath.Join(dir, "legacy.sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		operations := make(chan string, 4)
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				_ = conn.SetDeadline(time.Now().Add(time.Second))
+				line, err := bufio.NewReader(conn).ReadBytes('\n')
+				if err == nil {
+					var payload map[string]any
+					_ = json.Unmarshal(line, &payload)
+					op, _ := payload["op"].(string)
+					operations <- op
+					_, _ = io.WriteString(conn, "{\"ok\":true,\"language\":\"javascript\"}\n")
+				}
+				_ = conn.Close()
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		command := exec.CommandContext(ctx, node, script, "--client", "legacy", "--dir", dir)
+		command.Stdin = strings.NewReader(`{"code":"globalThis.changed = true","timeout_ms":1000}`)
+		output, err := command.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result map[string]any
+		if err := json.Unmarshal(output, &result); err != nil {
+			t.Fatal(err)
+		}
+		if detail, _ := result["error"].(map[string]any); detail["name"] != "KernelUpgradeRequiredError" {
+			t.Fatalf("legacy daemon should require explicit restart: %v", result)
+		}
+		_ = listener.Close()
+		<-stopped
+		close(operations)
+		var seen []string
+		for operation := range operations {
+			seen = append(seen, operation)
+		}
+		if len(seen) != 1 || seen[0] != "ping" {
+			t.Fatalf("code was submitted before capability check: %v", seen)
+		}
+	})
 	recoverable := request(map[string]any{"code": "await new Promise(resolve => setTimeout(resolve, 500))", "timeout_ms": 40})
 	if recoverable["ok"] != false || recoverable["context_reset"] == true {
 		t.Fatalf("ordinary timeout should retain context: %v", recoverable)

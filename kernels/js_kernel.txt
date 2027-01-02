@@ -518,6 +518,7 @@ async function runDaemon(contextId, kernelDir) {
         cwd: process.cwd(),
         created_at: createdAt,
         execution_count: executionCount,
+        execution_handshake: 1,
       };
     }
 
@@ -731,7 +732,15 @@ async function runDaemon(contextId, kernelDir) {
           return;
         }
         if (conn.destroyed || !conn.writable) return;
-        if ((req.op || "exec") === "exec") {
+        if (req.op === "ping" && req.execution_probe === true) {
+          // Keep the probed connection for execution, so a restart cannot
+          // replace the daemon between capability detection and submission.
+          const reply = await handleRequest(req, conn);
+          queued = false;
+          conn.write(JSON.stringify(reply) + "\n");
+          return;
+        }
+        if ((req.op || "exec") === "exec" && req.execution_handshake === 1 && (!req.language || req.language === "javascript")) {
           // A timed-out queued client must confirm that it still wants to
           // start. Its destructive watchdog begins only after this handshake,
           // never while another request owns the context.
@@ -843,6 +852,50 @@ function resetTimedOutDaemon(contextId, kernelDir) {
   }
 }
 
+function waitingTimeoutResponse(contextId) {
+  return {
+    ok: false, stdout: "", stderr: "", result: null, artifacts: [],
+    error: { name: "TimeoutError", value: `request timed out waiting for context '${contextId}'; canceled before execution`, traceback: "" },
+    execution_count: 0, duration_ms: 0, context_reset: false,
+  };
+}
+
+function probeKernelCapabilities(sock, contextId, timeoutMs) {
+  // Ping is supported by retained legacy kernels and cannot execute code.
+  // Learn the protocol before submitting a cell to an existing daemon.
+  return new Promise((resolve) => {
+    let buf = "";
+    let settled = false;
+    const timer = setTimeout(() => finish(waitingTimeoutResponse(contextId)), timeoutMs + 250);
+    const finish = (reply) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.off("data", onData);
+      sock.off("end", onEnd);
+      sock.off("error", onError);
+      if (reply.error || reply.execution_handshake !== 1) sock.destroy();
+      resolve(reply);
+    };
+    const parse = (line) => {
+      try { finish(JSON.parse(line)); }
+      catch { finish({ ok: false, error: { name: "KernelProtocolError", value: "kernel capability probe returned an invalid reply", traceback: "" } }); }
+    };
+    const onData = (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl !== -1) parse(buf.slice(0, nl));
+    };
+    const onEnd = () => { if (!settled) parse(buf.trim()); };
+    const onError = (error) => finish({ ok: false, error: formatError(error) });
+    sock.setEncoding("utf8");
+    sock.on("data", onData);
+    sock.on("end", onEnd);
+    sock.on("error", onError);
+    sock.write('{"op":"ping","execution_probe":true}\n');
+  });
+}
+
 async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0, stream = false) {
   const chunks = [];
   for await (const chunk of process.stdin) {
@@ -852,8 +905,27 @@ async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0
   }
   let payload = Buffer.concat(chunks).toString("utf8").trim();
   if (!payload) payload = '{"op":"ping"}';
-  const sock = await connectOrStart(contextId, kernelDir, allowSpawn);
-  const response = await new Promise((resolve, reject) => {
+  const request = JSON.parse(payload);
+  const isExecution = (request.op || "exec") === "exec";
+  const timeoutMs = typeof request.timeout_ms === "number" && request.timeout_ms > 0 ? request.timeout_ms : 30000;
+  let sock = await connectOrStart(contextId, kernelDir, allowSpawn);
+  const deadline = Date.now() + timeoutMs;
+  let response;
+  if (isExecution) {
+    const capabilities = await probeKernelCapabilities(sock, contextId, timeoutMs);
+    if (capabilities.error) {
+      response = JSON.stringify(capabilities);
+    } else if (capabilities.language && capabilities.language !== "javascript") {
+      response = JSON.stringify({ ok: false, error: { name: "LanguageMismatchError", value: `context '${contextId}' is a ${capabilities.language} context, not javascript`, traceback: "" } });
+    } else if (capabilities.execution_handshake !== 1) {
+      response = JSON.stringify({ ok: false, error: { name: "KernelUpgradeRequiredError", value: `JavaScript context '${contextId}' uses an older kernel; restart the context to enable safe deadlines (restarting discards its variables)`, traceback: "" } });
+    } else {
+      request.execution_handshake = 1;
+      payload = JSON.stringify(request);
+    }
+    if (response !== undefined) sock.destroy();
+  }
+  if (response === undefined) response = await new Promise((resolve, reject) => {
     let buf = "";
     let timer;
     let settled = false;
@@ -864,17 +936,9 @@ async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0
       if (error) reject(error);
       else resolve(value);
     };
-    const request = JSON.parse(payload);
-    const isExecution = (request.op || "exec") === "exec";
-    const timeoutMs = typeof request.timeout_ms === "number" && request.timeout_ms > 0 ? request.timeout_ms : 30000;
-    const deadline = Date.now() + timeoutMs;
     const expireWaiting = () => {
       sock.destroy();
-      finish(null, JSON.stringify({
-        ok: false, stdout: "", stderr: "", result: null, artifacts: [],
-        error: { name: "TimeoutError", value: `request timed out waiting for context '${contextId}'; canceled before execution`, traceback: "" },
-        execution_count: 0, duration_ms: 0, context_reset: false,
-      }));
+      finish(null, JSON.stringify(waitingTimeoutResponse(contextId)));
     };
     const startWatchdog = () => {
       if (timer) clearTimeout(timer);
@@ -920,7 +984,14 @@ async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0
     });
     sock.on("end", () => finish(null, buf.trim()));
     sock.on("error", (error) => finish(error));
-    if (isExecution) timer = setTimeout(expireWaiting, timeoutMs + 250);
+    if (isExecution) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        expireWaiting();
+        return;
+      }
+      timer = setTimeout(expireWaiting, remainingMs + 250);
+    }
     sock.write(payload + "\n");
   });
   if (spillBytes > 0 && Buffer.byteLength(response, "utf8") > spillBytes) {
