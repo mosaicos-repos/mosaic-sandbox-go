@@ -207,7 +207,7 @@ func New(opts ...Option) (*Client, error) {
 		endpoint = env["MAR_ENDPOINT"]
 	}
 	if endpoint == "" {
-		endpoint = "https://sandbox.mosaicos.com"
+		endpoint = "https://api.mosaicos.com"
 	}
 	endpoint = strings.TrimSuffix(endpoint, "/")
 	token := configured.token
