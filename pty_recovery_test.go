@@ -82,6 +82,47 @@ func TestPtyUpgradeHonorsCancelWithoutDeadline(t *testing.T) {
 	}
 }
 
+func TestPtySuccessfulUpgradeTransfersCancellationOwnership(t *testing.T) {
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw := testWSUpgrade(t, w, r)
+		if conn == nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		for i := 0; i < 2; i++ {
+			_, data, err := testWSReadClientFrame(rw)
+			if err != nil {
+				return
+			}
+			if err := testWSWriteServerFrame(conn, true, wsOpBinary, data); err != nil {
+				return
+			}
+		}
+	}))
+	connectCtx, cancelConnect := context.WithCancel(context.Background())
+	defer cancelConnect()
+	handle, err := (&Sandbox{ID: "sb", client: client}).Pty().Attach(connectCtx, "pty", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	// Once dial returns successfully, the connection belongs to the handle;
+	// cancellation of the completed dial must not close its live socket.
+	cancelConnect()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, message := range []string{"first", "second"} {
+		if err := handle.WriteString(ctx, message); err != nil {
+			t.Fatalf("write after successful dial cancellation: %v", err)
+		}
+		got, err := handle.Read(ctx)
+		if err != nil || string(got) != message {
+			t.Fatalf("read after successful dial cancellation: %q, %v", got, err)
+		}
+	}
+}
+
 type notifyingWriteConn struct {
 	net.Conn
 	started chan struct{}

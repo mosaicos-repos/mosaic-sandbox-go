@@ -595,6 +595,8 @@ func dialWebSocket(ctx context.Context, rawURL string, headers http.Header, tlsC
 		return nil, errors.New("WebSocket upgrade failed: invalid Sec-WebSocket-Accept header")
 	}
 
+	// Finish cancellation ownership before handing off a live connection:
+	// wait for any started callback, then reject a canceled context.
 	stopCancellation()
 	if err := ctx.Err(); err != nil {
 		_ = conn.Close()

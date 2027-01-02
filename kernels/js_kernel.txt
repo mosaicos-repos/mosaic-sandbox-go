@@ -735,9 +735,9 @@ async function runDaemon(contextId, kernelDir) {
         if (req.op === "ping" && req.execution_probe === true) {
           // Keep the probed connection for execution, so a restart cannot
           // replace the daemon between capability detection and submission.
-          const reply = await handleRequest(req, conn);
+          // Capability discovery must not inspect mutable execution state.
           queued = false;
-          conn.write(JSON.stringify(reply) + "\n");
+          conn.write(JSON.stringify({ ok: true, language: "javascript", execution_handshake: 1, pid: meta.pid, created_at: createdAt }) + "\n");
           return;
         }
         if ((req.op || "exec") === "exec" && req.execution_handshake === 1 && (!req.language || req.language === "javascript")) {
@@ -825,30 +825,31 @@ function toAscii(text) {
   return text.replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 }
 
-function resetTimedOutDaemon(contextId, kernelDir) {
+function resetTimedOutDaemon(contextId, kernelDir, identity) {
   // This client is a separate process: its timer still runs if the daemon's
   // event loop is blocked by a resumed cell. Verify the daemon identity before
   // stopping it, rather than signaling a stale PID from an old metadata file.
   const metaPath = path.join(kernelDir, `${contextId}.json`);
   try {
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-    if (meta.id !== contextId || meta.language !== "javascript" || !Number.isInteger(meta.pid) || meta.pid <= 1) return false;
+    if (!identity || meta.pid !== identity.pid || meta.created_at !== identity.created_at) return { reset: false, replaced: true };
+    if (meta.id !== contextId || meta.language !== "javascript" || !Number.isInteger(meta.pid) || meta.pid <= 1) return { reset: false, replaced: false };
     const command = fs.readFileSync(`/proc/${meta.pid}/cmdline`, "utf8").split("\0");
     const daemonArg = command.indexOf("--daemon");
-    if (!command.includes(path.resolve(__filename)) || daemonArg < 0 || command[daemonArg + 1] !== contextId) return false;
+    if (!command.includes(path.resolve(__filename)) || daemonArg < 0 || command[daemonArg + 1] !== contextId) return { reset: false, replaced: false };
     process.kill(meta.pid, "SIGKILL");
     // A later request may create a fresh context. Do not unlink another
     // daemon's metadata if a concurrent client has already restarted it.
     try {
       const current = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      if (current.pid === meta.pid) {
+      if (current.pid === identity.pid && current.created_at === identity.created_at) {
         try { fs.unlinkSync(path.join(kernelDir, `${contextId}.sock`)); } catch {}
         try { fs.unlinkSync(metaPath); } catch {}
       }
     } catch {}
-    return true;
+    return { reset: true, replaced: false };
   } catch {
-    return false;
+    return { reset: false, replaced: false };
   }
 }
 
@@ -911,15 +912,17 @@ async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0
   let sock = await connectOrStart(contextId, kernelDir, allowSpawn);
   const deadline = Date.now() + timeoutMs;
   let response;
+  let daemonIdentity;
   if (isExecution) {
     const capabilities = await probeKernelCapabilities(sock, contextId, timeoutMs);
     if (capabilities.error) {
       response = JSON.stringify(capabilities);
     } else if (capabilities.language && capabilities.language !== "javascript") {
       response = JSON.stringify({ ok: false, error: { name: "LanguageMismatchError", value: `context '${contextId}' is a ${capabilities.language} context, not javascript`, traceback: "" } });
-    } else if (capabilities.execution_handshake !== 1) {
+    } else if (capabilities.execution_handshake !== 1 || !Number.isInteger(capabilities.pid) || capabilities.pid <= 1 || typeof capabilities.created_at !== "string" || !capabilities.created_at) {
       response = JSON.stringify({ ok: false, error: { name: "KernelUpgradeRequiredError", value: `JavaScript context '${contextId}' uses an older kernel; restart the context to enable safe deadlines (restarting discards its variables)`, traceback: "" } });
     } else {
+      daemonIdentity = { pid: capabilities.pid, created_at: capabilities.created_at };
       request.execution_handshake = 1;
       payload = JSON.stringify(request);
     }
@@ -943,17 +946,20 @@ async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0
     const startWatchdog = () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
-        const reset = resetTimedOutDaemon(contextId, kernelDir);
+        const recoveryResult = resetTimedOutDaemon(contextId, kernelDir, daemonIdentity);
+        const reset = recoveryResult.reset;
         sock.destroy();
-        const recovery = reset
+        const recovery = recoveryResult.replaced
+          ? `context '${contextId}' identity changed; the current context was preserved`
+          : reset
           ? `context '${contextId}' was reset; its variables were discarded`
           : `context '${contextId}' could not be stopped; restart it before reusing it`;
         finish(null, JSON.stringify({
           ok: false, stdout: "", stderr: "", result: null, artifacts: [],
           error: { name: "TimeoutError", value: `code execution timed out after ${timeoutMs}ms; ${recovery}`, traceback: "" },
-          execution_count: 0, duration_ms: timeoutMs, context_reset: reset,
+          execution_count: 0, duration_ms: timeoutMs, context_reset: reset, context_replaced: recoveryResult.replaced,
         }));
-      }, Math.max(0, deadline - Date.now()) + 250);
+      }, Math.max(0, deadline + 250 - Date.now()));
     };
     sock.setEncoding("utf8");
     sock.on("data", (chunk) => {
@@ -968,7 +974,10 @@ async function runClient(contextId, kernelDir, allowSpawn = true, spillBytes = 0
           if (remainingMs <= 0) {
             expireWaiting();
           } else {
-            timer = setTimeout(expireWaiting, remainingMs + 250);
+            // Ready reserves the serial context slot for this request. Once
+            // start is sent, execution may proceed even if its notification
+            // is delayed; recovery can no longer claim queued cancellation.
+            startWatchdog();
             sock.write(JSON.stringify({ _start: true, timeout_ms: remainingMs }) + "\n");
           }
         } else if (line === '{"_kernel_started":true}' && isExecution) {

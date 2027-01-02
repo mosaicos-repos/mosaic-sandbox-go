@@ -22,15 +22,15 @@ This coordinated release adds Go PTY sessions, the code interpreter and its
 embedded Python/JavaScript kernels, Cloud Browser, and directory sync. It also
 preserves the structured payment/scope error fields reviewed in mirror PR #28
 and includes the PTY, directory, and interpreter corrections reviewed in
-canonical `mosaicos-repos/mosaic-sandbox#4333`.
+canonical `mosaicos-repos/mosaic-sandbox#4333` and recovery follow-up #4334.
 
 This is a preview synchronization of all 32 module build inputs, tests,
-embedded assets, and root LICENSE/NOTICE from canonical PR #4333 head
-`e3da4cff9b06698a339a4445532995243f9e047f`. Its module-input content digest is
-`deb19a549fae6764414f2f5b7bb3ff410deb6c20521a3a04bae9ae0b3537164b`.
+embedded assets, and root LICENSE/NOTICE from canonical PR #4334 head
+`ce0933223c209bb25cc33bbb08ffddddcf374b72`. Its module-input content digest is
+`fe3469aa00c6de693a4bd19c9f177338420e0e0d8b3dd5300c377f9e78e1f9b9`.
 
 The final release source is not selected by this preview. After canonical
-PR #4333 merges, the release operator resolves the protected-main commit,
+PR #4334 merges, the release operator resolves the protected-main commit,
 rechecks exact Go source parity, and records that full commit in the signed
 `v0.15.15` tag's `Source:` line alongside canonical `sdk-v0.15.15`. Do not merge
 or tag this preview before those source and parity gates pass.

@@ -30,12 +30,14 @@ func TestJavaScriptResumedCellDeadlineResetsContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		var meta struct {
-			PID int `json:"pid"`
-		}
-		if data, err := os.ReadFile(filepath.Join(dir, "review.json")); err == nil && json.Unmarshal(data, &meta) == nil && meta.PID > 1 {
-			if process, err := os.FindProcess(meta.PID); err == nil {
-				_ = process.Kill()
+		for _, id := range []string{"review", "unnotified", "replacement"} {
+			var meta struct {
+				PID int `json:"pid"`
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, id+".json")); err == nil && json.Unmarshal(data, &meta) == nil && meta.PID > 1 {
+				if process, err := os.FindProcess(meta.PID); err == nil {
+					_ = process.Kill()
+				}
 			}
 		}
 	})
@@ -146,6 +148,90 @@ func TestJavaScriptResumedCellDeadlineResetsContext(t *testing.T) {
 			t.Fatalf("code was submitted before capability check: %v", seen)
 		}
 	})
+	t.Run("confirmed start survives delayed notification", func(t *testing.T) {
+		// Simulate a delayed start notification without changing execution or
+		// confirmation behavior. Work must remain bounded after authorization.
+		delayed := strings.Replace(jsKernelScript, "conn.write('{\"_kernel_started\":true}\\n');", "// start notification delayed", 1)
+		if delayed == jsKernelScript {
+			t.Fatal("start notification fixture did not match")
+		}
+		delayedScript := filepath.Join(dir, "delayed-start.cjs")
+		if err := os.WriteFile(delayedScript, []byte(delayed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		command := exec.CommandContext(ctx, node, delayedScript, "--client", "unnotified", "--dir", dir)
+		command.Stdin = strings.NewReader(`{"code":"await Promise.resolve(); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 650); 42","timeout_ms":80}`)
+		output, err := command.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result map[string]any
+		if err := json.Unmarshal(output, &result); err != nil {
+			t.Fatal(err)
+		}
+		if result["context_reset"] != true {
+			t.Fatalf("confirmed work escaped watchdog while notification was delayed: %v", result)
+		}
+	})
+	t.Run("replacement daemon identity is preserved", func(t *testing.T) {
+		fixture := strings.TrimSuffix(jsKernelScript, "main();\n")
+		if fixture == jsKernelScript {
+			t.Fatal("kernel entry point fixture did not match")
+		}
+		fixture += `if (process.argv[2] === "--identity-check") {
+  process.stdout.write(JSON.stringify(resetTimedOutDaemon(process.argv[3], process.argv[4], JSON.parse(process.argv[5]))) + "\n");
+} else { main(); }
+`
+		identityScript := filepath.Join(dir, "identity-check.cjs")
+		if err := os.WriteFile(identityScript, []byte(fixture), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args []string, input string) map[string]any {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, node, append([]string{identityScript}, args...)...)
+			command.Stdin = strings.NewReader(input)
+			output, err := command.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result map[string]any
+			if err := json.Unmarshal(output, &result); err != nil {
+				t.Fatal(err)
+			}
+			return result
+		}
+		clientArgs := []string{"--client", "replacement", "--dir", dir}
+		initial := run(clientArgs, `{"code":"globalThis.retainedReplacement = 42; retainedReplacement","timeout_ms":2000}`)
+		if initial["ok"] != true {
+			t.Fatalf("replacement context initialization: %v", initial)
+		}
+		var meta struct {
+			PID       int    `json:"pid"`
+			CreatedAt string `json:"created_at"`
+		}
+		metadata, err := os.ReadFile(filepath.Join(dir, "replacement.json"))
+		if err != nil || json.Unmarshal(metadata, &meta) != nil {
+			t.Fatalf("replacement metadata: %v", err)
+		}
+		for _, stale := range []map[string]any{
+			{"pid": meta.PID + 1, "created_at": meta.CreatedAt},
+			{"pid": meta.PID, "created_at": "2000-01-01T00:00:00.000Z"},
+		} {
+			identity, _ := json.Marshal(stale)
+			result := run([]string{"--identity-check", "replacement", dir, string(identity)}, "")
+			if result["reset"] != false || result["replaced"] != true {
+				t.Fatalf("stale identity targeted replacement daemon: %v", result)
+			}
+		}
+		after := run(clientArgs, `{"code":"retainedReplacement","timeout_ms":2000}`)
+		if after["ok"] != true || after["result"] != "42" {
+			t.Fatalf("replacement context was changed by stale recovery: %v", after)
+		}
+	})
 	recoverable := request(map[string]any{"code": "await new Promise(resolve => setTimeout(resolve, 500))", "timeout_ms": 40})
 	if recoverable["ok"] != false || recoverable["context_reset"] == true {
 		t.Fatalf("ordinary timeout should retain context: %v", recoverable)
@@ -206,6 +292,24 @@ func TestJavaScriptResumedCellDeadlineResetsContext(t *testing.T) {
 	unchanged := request(map[string]any{"code": "typeof queuedChanged + ':' + saved", "timeout_ms": 2000})
 	if unchanged["ok"] != true || !strings.Contains(unchanged["result"].(string), "undefined:42") {
 		t.Fatalf("canceled queued cell changed context: %v", unchanged)
+	}
+	// Capability discovery must still work after normal temporary-directory
+	// cleanup, before the next execution can repair the daemon's working dir.
+	removed := filepath.Join(dir, "removed-work")
+	if err := os.Mkdir(removed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	removedJSON, _ := json.Marshal(removed)
+	cleaned := request(map[string]any{
+		"code":       "process.chdir(" + string(removedJSON) + "); require('node:fs').rmdirSync(" + string(removedJSON) + ");",
+		"timeout_ms": 2000,
+	})
+	if cleaned["ok"] != true {
+		t.Fatalf("temporary-directory cleanup: %v", cleaned)
+	}
+	recovered := request(map[string]any{"code": "saved", "cwd": dir, "timeout_ms": 2000})
+	if recovered["ok"] != true || recovered["result"] != "42" {
+		t.Fatalf("replacement working directory lost context: %v", recovered)
 	}
 	// A bounded synchronous wait after await runs on the daemon's event loop.
 	// The separate client must still enforce the execution deadline.
